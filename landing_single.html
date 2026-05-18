@@ -1,0 +1,3065 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"/><title>Лендинг · единый HTML</title><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@300;400;500;600;700;800&family=Unbounded:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
+<style>html,body{margin:0;padding:0;font-family:'Onest',system-ui,sans-serif;background:#0a0a0a;}*{box-sizing:border-box;}</style>
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+</head><body><div id="root"></div><script type="text/babel" data-presets="react">
+
+// DesignCanvas.jsx — Figma-ish design canvas wrapper
+// Warm gray grid bg + Sections + Artboards + PostIt notes.
+// Artboards are reorderable (grip-drag), deletable, labels/titles are
+// inline-editable, and any artboard can be opened in a fullscreen focus
+// overlay (←/→/Esc). State persists to a .design-canvas.state.json sidecar
+// via the host bridge. No assets, no deps.
+//
+// Usage:
+//   <DesignCanvas>
+//     <DCSection id="onboarding" title="Onboarding" subtitle="First-run variants">
+//       <DCArtboard id="a" label="A · Dusk" width={260} height={480}>…</DCArtboard>
+//       <DCArtboard id="b" label="B · Minimal" width={260} height={480}>…</DCArtboard>
+//     </DCSection>
+//   </DesignCanvas>
+
+const DC = {
+  bg: '#f0eee9',
+  grid: 'rgba(0,0,0,0.06)',
+  label: 'rgba(60,50,40,0.7)',
+  title: 'rgba(40,30,20,0.85)',
+  subtitle: 'rgba(60,50,40,0.6)',
+  postitBg: '#fef4a8',
+  postitText: '#5a4a2a',
+  font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
+};
+
+// One-time CSS injection (classes are dc-prefixed so they don't collide with
+// the hosted design's own styles).
+if (typeof document !== 'undefined' && !document.getElementById('dc-styles')) {
+  const s = document.createElement('style');
+  s.id = 'dc-styles';
+  s.textContent = [
+  '.dc-editable{cursor:text;outline:none;white-space:nowrap;border-radius:3px;padding:0 2px;margin:0 -2px}',
+  '.dc-editable:focus{background:#fff;box-shadow:0 0 0 1.5px #c96442}',
+  '[data-dc-slot]{transition:transform .18s cubic-bezier(.2,.7,.3,1)}',
+  '[data-dc-slot].dc-dragging{transition:none;z-index:10;pointer-events:none}',
+  '[data-dc-slot].dc-dragging .dc-card{box-shadow:0 12px 40px rgba(0,0,0,.25),0 0 0 2px #c96442;transform:scale(1.02)}',
+  // isolation:isolate contains artboard content's z-indexes so a
+  // z-indexed child (sticky navbar etc.) can't paint over .dc-header or
+  // the .dc-menu popover that drops into the top of the card.
+  '.dc-card{isolation:isolate;transition:box-shadow .15s,transform .15s}',
+  '.dc-card *{scrollbar-width:none}',
+  '.dc-card *::-webkit-scrollbar{display:none}',
+  // Per-artboard header: grip + label on the left, delete/expand on the
+  // right. Single flex row; when the artboard's on-screen width is too
+  // narrow for both the label yields (ellipsis, then hidden entirely below
+  // ~4ch via the container query) and the buttons stay on the row.
+  '.dc-header{position:absolute;bottom:100%;left:-4px;margin-bottom:calc(4px * var(--dc-inv-zoom,1));z-index:2;',
+  '  display:flex;align-items:center;container-type:inline-size}',
+  '.dc-labelrow{display:flex;align-items:center;gap:4px;height:24px;flex:1 1 auto;min-width:0}',
+  '.dc-grip{flex:0 0 auto;cursor:grab;display:flex;align-items:center;padding:5px 4px;border-radius:4px;transition:background .12s,opacity .12s}',
+  '.dc-grip:hover{background:rgba(0,0,0,.08)}',
+  '.dc-grip:active{cursor:grabbing}',
+  '.dc-labeltext{flex:1 1 auto;min-width:0;cursor:pointer;border-radius:4px;padding:3px 6px;',
+  '  display:flex;align-items:center;transition:background .12s;overflow:hidden}',
+  // Below ~4ch of label room: hide the label entirely, and drop the grip to
+  // hover-only (same reveal rule as .dc-btns) so a narrow header is clean
+  // until the card is moused.
+  '@container (max-width: 110px){',
+  '  .dc-labeltext{display:none}',
+  '  .dc-grip{opacity:0}',
+  '  [data-dc-slot]:hover .dc-grip{opacity:1}',
+  '}',
+  '.dc-labeltext:hover{background:rgba(0,0,0,.05)}',
+  '.dc-labeltext .dc-editable{overflow:hidden;text-overflow:ellipsis;max-width:100%}',
+  '.dc-labeltext .dc-editable:focus{overflow:visible;text-overflow:clip}',
+  '.dc-btns{flex:0 0 auto;margin-left:auto;display:flex;gap:2px;opacity:0;transition:opacity .12s}',
+  '[data-dc-slot]:hover .dc-btns,.dc-btns:has(.dc-menu){opacity:1}',
+  '.dc-expand,.dc-kebab{width:22px;height:22px;border-radius:5px;border:none;cursor:pointer;padding:0;',
+  '  background:transparent;color:rgba(60,50,40,.7);display:flex;align-items:center;justify-content:center;',
+  '  font:inherit;transition:background .12s,color .12s}',
+  '.dc-expand:hover,.dc-kebab:hover{background:rgba(0,0,0,.06);color:#2a251f}',
+  // Slot hosting an open menu floats above later siblings (which otherwise
+  // paint on top — same z-index:auto, later DOM order) so the popup isn't
+  // clipped by the next card.
+  '[data-dc-slot]:has(.dc-menu){z-index:10}',
+  '.dc-menu{position:absolute;top:100%;right:0;margin-top:4px;background:#fff;border-radius:8px;',
+  '  box-shadow:0 8px 28px rgba(0,0,0,.18),0 0 0 1px rgba(0,0,0,.05);padding:4px;min-width:160px;z-index:10}',
+  '.dc-menu button{display:block;width:100%;padding:7px 10px;border:0;background:transparent;',
+  '  border-radius:5px;font-family:inherit;font-size:13px;font-weight:500;line-height:1.2;',
+  '  color:#29261b;cursor:pointer;text-align:left;transition:background .12s;white-space:nowrap}',
+  '.dc-menu button:hover{background:rgba(0,0,0,.05)}',
+  '.dc-menu hr{border:0;border-top:1px solid rgba(0,0,0,.08);margin:4px 2px}',
+  '.dc-menu .dc-danger{color:#c96442}',
+  '.dc-menu .dc-danger:hover{background:rgba(201,100,66,.1)}',
+  // Chrome (titles / labels / buttons) counter-scales against the viewport
+  // zoom so it stays a constant on-screen size. --dc-inv-zoom is set by
+  // DCViewport on every transform update and inherits to all descendants —
+  // any overlay inside the world (e.g. a TweaksPanel on an artboard) can use
+  // it the same way.
+  //
+  // The header uses transform:scale (out-of-flow, so layout impact doesn't
+  // matter) with its world-space width set to card-width / inv-zoom so that
+  // after counter-scaling its on-screen width exactly matches the card's —
+  // that's what lets the container query + text-overflow behave against the
+  // card's visible edge at every zoom level.
+  //
+  // The section head uses CSS zoom instead of transform so its layout box
+  // grows with the counter-scale, pushing the card row down — otherwise the
+  // constant-screen-size title would overflow into the (shrinking) world-
+  // space gap and overlap the artboard headers at low zoom.
+  '.dc-header{width:calc((100% + 4px) / var(--dc-inv-zoom,1));',
+  '  transform:scale(var(--dc-inv-zoom,1));transform-origin:bottom left}',
+  '.dc-sectionhead{zoom:var(--dc-inv-zoom,1)}'].
+  join('\n');
+  document.head.appendChild(s);
+}
+
+const DCCtx = React.createContext(null);
+
+// Recursively unwrap React.Fragment so <>…</> grouping doesn't hide
+// DCSection/DCArtboard children from the type-based walks below.
+function dcFlatten(children) {
+  const out = [];
+  React.Children.forEach(children, (c) => {
+    if (c && c.type === React.Fragment) out.push(...dcFlatten(c.props.children));else
+    out.push(c);
+  });
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────────
+// DesignCanvas — stateful wrapper around the pan/zoom viewport.
+// Owns runtime state (per-section order, renamed titles/labels, hidden
+// artboards, focused artboard). Order/titles/labels/hidden persist to a
+// .design-canvas.state.json
+// sidecar next to the HTML. Reads go via plain fetch() so the saved
+// arrangement is visible anywhere the HTML + sidecar are served together
+// (omelette preview, direct link, downloaded zip). Writes go through the
+// host's window.omelette bridge — editing requires the omelette runtime.
+// Focus is ephemeral.
+// ─────────────────────────────────────────────────────────────
+const DC_STATE_FILE = '.design-canvas.state.json';
+
+function DesignCanvas({ children, minScale, maxScale, style }) {
+  const [state, setState] = React.useState({ sections: {}, focus: null });
+  // Hold rendering until the sidecar read settles so the saved order/titles
+  // appear on first paint (no source-order flash). didRead gates writes until
+  // the read settles so the empty initial state can't clobber a slow read;
+  // skipNextWrite suppresses the one echo-write that would otherwise follow
+  // hydration.
+  const [ready, setReady] = React.useState(false);
+  const didRead = React.useRef(false);
+  const skipNextWrite = React.useRef(false);
+
+  React.useEffect(() => {
+    let off = false;
+    fetch('./' + DC_STATE_FILE).
+    then((r) => r.ok ? r.json() : null).
+    then((saved) => {
+      if (off || !saved || !saved.sections) return;
+      skipNextWrite.current = true;
+      setState((s) => ({ ...s, sections: saved.sections }));
+    }).
+    catch(() => {}).
+    finally(() => {didRead.current = true;if (!off) setReady(true);});
+    const t = setTimeout(() => {if (!off) setReady(true);}, 150);
+    return () => {off = true;clearTimeout(t);};
+  }, []);
+
+  React.useEffect(() => {
+    if (!didRead.current) return;
+    if (skipNextWrite.current) {skipNextWrite.current = false;return;}
+    const t = setTimeout(() => {
+      window.omelette?.writeFile(DC_STATE_FILE, JSON.stringify({ sections: state.sections })).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [state.sections]);
+
+  // Build registries synchronously from children so FocusOverlay can read
+  // them in the same render. Fragments are flattened; wrapping in other
+  // elements still opts out of focus/reorder.
+  const registry = {}; // slotId -> { sectionId, artboard }
+  const sectionMeta = {}; // sectionId -> { title, subtitle, slotIds[] }
+  const sectionOrder = [];
+  dcFlatten(children).forEach((sec) => {
+    if (!sec || sec.type !== DCSection) return;
+    const sid = sec.props.id ?? sec.props.title;
+    if (!sid) return;
+    sectionOrder.push(sid);
+    const persisted = state.sections[sid] || {};
+    const abs = [];
+    dcFlatten(sec.props.children).forEach((ab) => {
+      if (!ab || ab.type !== DCArtboard) return;
+      const aid = ab.props.id ?? ab.props.label;
+      if (aid) abs.push([aid, ab]);
+    });
+    // hidden is scoped to one source revision — when the agent regenerates
+    // (artboard-ID set changes), prior deletes don't apply to new content.
+    const srcKey = abs.map(([k]) => k).join('\x1f');
+    const hidden = persisted.srcKey === srcKey ? persisted.hidden || [] : [];
+    const srcIds = [];
+    abs.forEach(([aid, ab]) => {
+      if (hidden.includes(aid)) return;
+      registry[`${sid}/${aid}`] = { sectionId: sid, artboard: ab };
+      srcIds.push(aid);
+    });
+    const kept = (persisted.order || []).filter((k) => srcIds.includes(k));
+    sectionMeta[sid] = {
+      title: persisted.title ?? sec.props.title,
+      subtitle: sec.props.subtitle,
+      slotIds: [...kept, ...srcIds.filter((k) => !kept.includes(k))]
+    };
+  });
+
+  const api = React.useMemo(() => ({
+    state,
+    section: (id) => state.sections[id] || {},
+    patchSection: (id, p) => setState((s) => ({
+      ...s,
+      sections: { ...s.sections, [id]: { ...s.sections[id], ...(typeof p === 'function' ? p(s.sections[id] || {}) : p) } }
+    })),
+    setFocus: (slotId) => setState((s) => ({ ...s, focus: slotId }))
+  }), [state]);
+
+  // Esc exits focus; any outside pointerdown commits an in-progress rename.
+  React.useEffect(() => {
+    const onKey = (e) => {if (e.key === 'Escape') api.setFocus(null);};
+    const onPd = (e) => {
+      const ae = document.activeElement;
+      if (ae && ae.isContentEditable && !ae.contains(e.target)) ae.blur();
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPd, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPd, true);
+    };
+  }, [api]);
+
+  return (
+    <DCCtx.Provider value={api}>
+      <DCViewport minScale={minScale} maxScale={maxScale} style={style}>{ready && children}</DCViewport>
+      {state.focus && registry[state.focus] &&
+      <DCFocusOverlay entry={registry[state.focus]} sectionMeta={sectionMeta} sectionOrder={sectionOrder} />
+      }
+    </DCCtx.Provider>);
+
+}
+
+// ─────────────────────────────────────────────────────────────
+// DCViewport — transform-based pan/zoom (internal)
+//
+// Input mapping (Figma-style):
+//   • trackpad pinch  → zoom   (ctrlKey wheel; Safari gesture* events)
+//   • trackpad scroll → pan    (two-finger)
+//   • mouse wheel     → zoom   (notched; distinguished from trackpad scroll)
+//   • middle-drag / primary-drag-on-bg → pan
+//
+// Transform state lives in a ref and is written straight to the DOM
+// (translate3d + will-change) so wheel ticks don't go through React —
+// keeps pans at 60fps on dense canvases.
+// ─────────────────────────────────────────────────────────────
+function DCViewport({ children, minScale = 0.1, maxScale = 8, style = {} }) {
+  const vpRef = React.useRef(null);
+  const worldRef = React.useRef(null);
+  const tf = React.useRef({ x: 0, y: 0, scale: 1 });
+  // Persist viewport across reloads so the user lands back where they were
+  // after an agent edit or browser refresh. The sandbox origin is already
+  // per-project; pathname keeps multiple canvas files in one project apart.
+  const tfKey = 'dc-viewport:' + location.pathname;
+  const saveT = React.useRef(0);
+
+  const lastPostedScale = React.useRef();
+  const apply = React.useCallback(() => {
+    const { x, y, scale } = tf.current;
+    const el = worldRef.current;
+    if (!el) return;
+    el.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+    // Exposed for zoom-invariant chrome (labels, buttons, TweaksPanel).
+    el.style.setProperty('--dc-inv-zoom', String(1 / scale));
+    // Keep the host toolbar's % readout in sync with the canvas scale. Pan
+    // ticks leave scale unchanged — skip the cross-frame post for those.
+    if (lastPostedScale.current !== scale) {
+      lastPostedScale.current = scale;
+      window.parent.postMessage({ type: '__dc_zoom', scale }, '*');
+    }
+    clearTimeout(saveT.current);
+    saveT.current = setTimeout(() => {
+      try {localStorage.setItem(tfKey, JSON.stringify(tf.current));} catch {}
+    }, 200);
+  }, [tfKey]);
+
+  React.useLayoutEffect(() => {
+    const flush = () => {
+      clearTimeout(saveT.current);
+      try {localStorage.setItem(tfKey, JSON.stringify(tf.current));} catch {}
+    };
+    try {
+      const s = JSON.parse(localStorage.getItem(tfKey) || 'null');
+      if (s && Number.isFinite(s.x) && Number.isFinite(s.y) && Number.isFinite(s.scale)) {
+        tf.current = { x: s.x, y: s.y, scale: Math.min(maxScale, Math.max(minScale, s.scale)) };
+        apply();
+      }
+    } catch {}
+    // Flush on pagehide and unmount so a reload within the 200ms debounce
+    // window doesn't drop the last pan/zoom.
+    window.addEventListener('pagehide', flush);
+    return () => {window.removeEventListener('pagehide', flush);flush();};
+  }, []);
+
+  React.useEffect(() => {
+    const vp = vpRef.current;
+    if (!vp) return;
+
+    const zoomAt = (cx, cy, factor) => {
+      const r = vp.getBoundingClientRect();
+      const px = cx - r.left,py = cy - r.top;
+      const t = tf.current;
+      const next = Math.min(maxScale, Math.max(minScale, t.scale * factor));
+      const k = next / t.scale;
+      // --dc-inv-zoom consumers (.dc-sectionhead's CSS zoom, each section's
+      // marginBottom) reflow on every scale change, vertically shifting the
+      // world layout — so a world point mathematically pinned under the cursor
+      // drifts as you zoom (content creeps up on zoom-in, down on zoom-out).
+      // Anchor the DOM element under the cursor instead: record its screen Y,
+      // apply the transform + --dc-inv-zoom, then cancel whatever vertical
+      // drift the reflow introduced so it stays put on screen.
+      let marker = null,markerY0 = 0;
+      if (k !== 1) {
+        const hit = document.elementFromPoint(cx, cy);
+        marker = hit && hit.closest ? hit.closest('[data-dc-slot],[data-dc-section]') : null;
+        if (marker) markerY0 = marker.getBoundingClientRect().top;
+      }
+      // keep the world point under the cursor fixed
+      t.x = px - (px - t.x) * k;
+      t.y = py - (py - t.y) * k;
+      t.scale = next;
+      apply();
+      if (marker) {
+        // A pure zoom around (cx, cy) maps screen Y → cy + (Y - cy) * k. Any
+        // departure after the --dc-inv-zoom reflow is the layout drift.
+        const drift = marker.getBoundingClientRect().top - (cy + (markerY0 - cy) * k);
+        if (Math.abs(drift) > 0.1) {t.y -= drift;apply();}
+      }
+    };
+
+    // Mouse-wheel vs trackpad-scroll heuristic. A physical wheel sends
+    // line-mode deltas (Firefox) or large integer pixel deltas with no X
+    // component (Chrome/Safari, typically multiples of 100/120). Trackpad
+    // two-finger scroll sends small/fractional pixel deltas, often with
+    // non-zero deltaX. ctrlKey is set by the browser for trackpad pinch.
+    const isMouseWheel = (e) =>
+    e.deltaMode !== 0 ||
+    e.deltaX === 0 && Number.isInteger(e.deltaY) && Math.abs(e.deltaY) >= 40;
+
+    const onWheel = (e) => {
+      e.preventDefault();
+      if (isGesturing) return; // Safari: gesture* owns the pinch — discard concurrent wheels
+      if ((e.ctrlKey || e.metaKey) && !isMouseWheel(e)) {
+        // trackpad pinch, or ctrl/cmd + smooth-scroll mouse. Notched
+        // wheels fall through to the fixed-step branch below.
+        zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+      } else if (isMouseWheel(e)) {
+        // notched mouse wheel — fixed-ratio step per click
+        zoomAt(e.clientX, e.clientY, Math.exp(-Math.sign(e.deltaY) * 0.18));
+      } else {
+        // trackpad two-finger scroll — pan
+        tf.current.x -= e.deltaX;
+        tf.current.y -= e.deltaY;
+        apply();
+      }
+    };
+
+    // Safari sends native gesture* events for trackpad pinch with a smooth
+    // e.scale; preferring these over the ctrl+wheel fallback gives a much
+    // better feel there. No-ops on other browsers. Safari also fires
+    // ctrlKey wheel events during the same pinch — isGesturing makes
+    // onWheel drop those entirely so they neither zoom nor pan.
+    let gsBase = 1;
+    let isGesturing = false;
+    const onGestureStart = (e) => {e.preventDefault();isGesturing = true;gsBase = tf.current.scale;};
+    const onGestureChange = (e) => {
+      e.preventDefault();
+      zoomAt(e.clientX, e.clientY, gsBase * e.scale / tf.current.scale);
+    };
+    const onGestureEnd = (e) => {e.preventDefault();isGesturing = false;};
+
+    // Drag-pan: middle button anywhere, or primary button on canvas
+    // background (anything that isn't an artboard or an inline editor).
+    let drag = null;
+    const onPointerDown = (e) => {
+      const onBg = !e.target.closest('[data-dc-slot], .dc-editable');
+      if (!(e.button === 1 || e.button === 0 && onBg)) return;
+      e.preventDefault();
+      vp.setPointerCapture(e.pointerId);
+      drag = { id: e.pointerId, lx: e.clientX, ly: e.clientY };
+      vp.style.cursor = 'grabbing';
+    };
+    const onPointerMove = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      tf.current.x += e.clientX - drag.lx;
+      tf.current.y += e.clientY - drag.ly;
+      drag.lx = e.clientX;drag.ly = e.clientY;
+      apply();
+    };
+    const onPointerUp = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      vp.releasePointerCapture(e.pointerId);
+      drag = null;
+      vp.style.cursor = '';
+    };
+
+    // Host-driven zoom (toolbar % menu). Zooms around viewport centre so the
+    // visible midpoint stays fixed — matching the host's iframe-zoom feel.
+    const onHostMsg = (e) => {
+      const d = e.data;
+      if (d && d.type === '__dc_set_zoom' && typeof d.scale === 'number') {
+        const r = vp.getBoundingClientRect();
+        zoomAt(r.left + r.width / 2, r.top + r.height / 2, d.scale / tf.current.scale);
+      } else if (d && d.type === '__dc_probe') {
+        // Host's [readyGen] reset asks whether a canvas is present; it
+        // fires on the iframe's native 'load', which for canvases with
+        // images/fonts is after our mount-time announce, so re-announce.
+        // Clear the pan-tick guard so apply() re-posts the current scale
+        // even if it's unchanged — the host just reset dcScale to 1.
+        window.parent.postMessage({ type: '__dc_present' }, '*');
+        lastPostedScale.current = undefined;
+        apply();
+      }
+    };
+    window.addEventListener('message', onHostMsg);
+    // Announce canvas mode so the host toolbar proxies its % control here
+    // instead of scaling the iframe element (which would just shrink the
+    // viewport window of an infinite canvas). The apply() that follows emits
+    // the initial __dc_zoom so the toolbar % is correct before first pinch.
+    // lastPostedScale reset mirrors the __dc_probe handler: the layout
+    // effect's restore-path apply() may already have posted the restored
+    // scale (before __dc_present), so clear the guard to re-post it in order.
+    window.parent.postMessage({ type: '__dc_present' }, '*');
+    lastPostedScale.current = undefined;
+    apply();
+
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    vp.addEventListener('gesturestart', onGestureStart, { passive: false });
+    vp.addEventListener('gesturechange', onGestureChange, { passive: false });
+    vp.addEventListener('gestureend', onGestureEnd, { passive: false });
+    vp.addEventListener('pointerdown', onPointerDown);
+    vp.addEventListener('pointermove', onPointerMove);
+    vp.addEventListener('pointerup', onPointerUp);
+    vp.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('message', onHostMsg);
+      vp.removeEventListener('wheel', onWheel);
+      vp.removeEventListener('gesturestart', onGestureStart);
+      vp.removeEventListener('gesturechange', onGestureChange);
+      vp.removeEventListener('gestureend', onGestureEnd);
+      vp.removeEventListener('pointerdown', onPointerDown);
+      vp.removeEventListener('pointermove', onPointerMove);
+      vp.removeEventListener('pointerup', onPointerUp);
+      vp.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [apply, minScale, maxScale]);
+
+  const gridSvg = `url("data:image/svg+xml,%3Csvg width='120' height='120' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M120 0H0v120' fill='none' stroke='${encodeURIComponent(DC.grid)}' stroke-width='1'/%3E%3C/svg%3E")`;
+  return (
+    <div
+      ref={vpRef}
+      className="design-canvas"
+      style={{
+        height: '100vh', width: '100vw',
+        background: DC.bg,
+        overflow: 'hidden',
+        overscrollBehavior: 'none',
+        touchAction: 'none',
+        position: 'relative',
+        fontFamily: DC.font,
+        boxSizing: 'border-box',
+        ...style
+      }}>
+      
+      <div
+        ref={worldRef}
+        style={{
+          position: 'absolute', top: 0, left: 0,
+          transformOrigin: '0 0',
+          willChange: 'transform',
+          width: 'max-content', minWidth: '100%',
+          minHeight: '100%',
+          padding: '60px 0 80px'
+        }}>
+        
+        <div style={{ position: 'absolute', inset: -6000, backgroundImage: gridSvg, backgroundSize: '120px 120px', pointerEvents: 'none', zIndex: -1 }} />
+        {children}
+      </div>
+    </div>);
+
+}
+
+// ─────────────────────────────────────────────────────────────
+// DCSection — editable title + h-row of artboards in persisted order
+// ─────────────────────────────────────────────────────────────
+function DCSection({ id, title, subtitle, children, gap = 48 }) {
+  const ctx = React.useContext(DCCtx);
+  const sid = id ?? title;
+  const all = React.Children.toArray(dcFlatten(children));
+  const artboards = all.filter((c) => c && c.type === DCArtboard);
+  const rest = all.filter((c) => !(c && c.type === DCArtboard));
+  const sec = ctx && sid && ctx.section(sid) || {};
+  // Must match DesignCanvas's srcKey computation exactly (it filters falsy
+  // IDs), or onDelete persists a srcKey that DesignCanvas never recognizes.
+  const allIds = artboards.map((a) => a.props.id ?? a.props.label).filter(Boolean);
+  const srcKey = allIds.join('\x1f');
+  const hidden = sec.srcKey === srcKey ? sec.hidden || [] : [];
+  const srcOrder = allIds.filter((k) => !hidden.includes(k));
+
+  const order = React.useMemo(() => {
+    const kept = (sec.order || []).filter((k) => srcOrder.includes(k));
+    return [...kept, ...srcOrder.filter((k) => !kept.includes(k))];
+  }, [sec.order, srcOrder.join('|')]);
+
+  const byId = Object.fromEntries(artboards.map((a) => [a.props.id ?? a.props.label, a]));
+
+  // marginBottom counter-scales so the on-screen gap between sections stays
+  // constant — otherwise at low zoom the (world-space) gap collapses while
+  // the screen-constant sectionhead below it doesn't, and the title reads as
+  // belonging to the section above. paddingBottom below is just enough for
+  // the 24px artboard-header (abs-positioned above each card) plus ~8px, so
+  // the title sits tight against its own row at every zoom.
+  return (
+    <div data-dc-section={sid}
+    style={{ marginBottom: 'calc(80px * var(--dc-inv-zoom, 1))', position: 'relative' }}>
+      <div style={{ padding: '0 60px' }}>
+        <div className="dc-sectionhead" style={{ paddingBottom: 36 }}>
+          <DCEditable tag="div" value={sec.title ?? title}
+          onChange={(v) => ctx && sid && ctx.patchSection(sid, { title: v })}
+          style={{ fontSize: 28, fontWeight: 600, color: DC.title, letterSpacing: -0.4, marginBottom: 6, display: 'inline-block' }} />
+          {subtitle && <div style={{ fontSize: 16, color: DC.subtitle }}>{subtitle}</div>}
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap, padding: '0 60px', alignItems: 'flex-start', width: 'max-content' }}>
+        {order.map((k) =>
+        <DCArtboardFrame key={k} sectionId={sid} artboard={byId[k]} order={order}
+        label={(sec.labels || {})[k] ?? byId[k].props.label}
+        onRename={(v) => ctx && ctx.patchSection(sid, (x) => ({ labels: { ...x.labels, [k]: v } }))}
+        onReorder={(next) => ctx && ctx.patchSection(sid, { order: next })}
+        onDelete={() => ctx && ctx.patchSection(sid, (x) => ({
+          hidden: [...(x.srcKey === srcKey ? x.hidden || [] : []), k],
+          srcKey
+        }))}
+        onFocus={() => ctx && ctx.setFocus(`${sid}/${k}`)} />
+        )}
+      </div>
+      {rest}
+    </div>);
+
+}
+
+// DCArtboard — marker; rendered by DCArtboardFrame via DCSection.
+function DCArtboard() {return null;}
+
+// Per-artboard export (kind: 'png' | 'html'). Both paths share the same
+// self-contained clone: computed styles baked in, @font-face / <img> /
+// inline-style background-image urls inlined as data URIs. PNG wraps the
+// clone in foreignObject→canvas at 3× the artboard's natural width×height
+// (same pipeline the host uses for page captures); HTML wraps it in a
+// minimal standalone document. Both are independent of viewport zoom.
+async function dcExport(node, w, h, name, kind) {
+  try {await document.fonts.ready;} catch {}
+  const toDataURL = (url) => fetch(url).then((r) => r.blob()).then((b) => new Promise((res) => {
+    const fr = new FileReader();fr.onload = () => res(fr.result);fr.onerror = () => res(url);fr.readAsDataURL(b);
+  })).catch(() => url);
+
+  // Collect @font-face rules. ss.cssRules throws SecurityError on
+  // cross-origin sheets (e.g. fonts.googleapis.com) — in that case fetch
+  // the CSS text directly (those endpoints send ACAO:*) and regex-extract
+  // the blocks. @import and @media/@supports are walked so nested
+  // @font-face rules aren't missed.
+  const fontRules = [],pending = [],seen = new Set();
+  const scrapeCss = (href) => {
+    if (seen.has(href)) return;seen.add(href);
+    pending.push(fetch(href).then((r) => r.text()).then((css) => {
+      for (const m of css.match(/@font-face\s*{[^}]*}/g) || []) fontRules.push({ css: m, base: href });
+      for (const m of css.matchAll(/@import\s+(?:url\()?['"]?([^'")\s;]+)/g))
+      scrapeCss(new URL(m[1], href).href);
+    }).catch(() => {}));
+  };
+  const walk = (rules, base) => {
+    for (const r of rules) {
+      if (r.type === CSSRule.FONT_FACE_RULE) fontRules.push({ css: r.cssText, base });else
+      if (r.type === CSSRule.IMPORT_RULE && r.styleSheet) {
+        const ibase = r.styleSheet.href || base;
+        try {walk(r.styleSheet.cssRules, ibase);} catch {scrapeCss(ibase);}
+      } else if (r.cssRules) walk(r.cssRules, base);
+    }
+  };
+  for (const ss of document.styleSheets) {
+    const base = ss.href || location.href;
+    try {walk(ss.cssRules, base);} catch {if (ss.href) scrapeCss(ss.href);}
+  }
+  while (pending.length) await pending.shift();
+  const fontCss = (await Promise.all(fontRules.map(async (rule) => {
+    let out = rule.css,m;const re = /url\((['"]?)([^'")]+)\1\)/g;
+    while (m = re.exec(rule.css)) {
+      if (m[2].indexOf('data:') === 0) continue;
+      let abs;try {abs = new URL(m[2], rule.base).href;} catch {continue;}
+      out = out.split(m[0]).join('url("' + (await toDataURL(abs)) + '")');
+    }
+    return out;
+  }))).join('\n');
+
+  const cloneStyled = (src) => {
+    if (src.nodeType === 8 || src.nodeType === 1 && src.tagName === 'SCRIPT') return document.createTextNode('');
+    const dst = src.cloneNode(false);
+    if (src.nodeType === 1) {
+      const cs = getComputedStyle(src);let txt = '';
+      for (let i = 0; i < cs.length; i++) txt += cs[i] + ':' + cs.getPropertyValue(cs[i]) + ';';
+      dst.setAttribute('style', txt + 'animation:none;transition:none;');
+      if (src.tagName === 'CANVAS') try {const im = document.createElement('img');im.src = src.toDataURL();im.setAttribute('style', txt);return im;} catch {}
+    }
+    for (let c = src.firstChild; c; c = c.nextSibling) dst.appendChild(cloneStyled(c));
+    return dst;
+  };
+  const clone = cloneStyled(node);
+  clone.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+  // Drop the card's own shadow/radius so the export is a flush w×h rect;
+  // the artboard's own background (if any) is already in the computed style.
+  clone.style.boxShadow = 'none';clone.style.borderRadius = '0';
+
+  const jobs = [];
+  clone.querySelectorAll('img').forEach((el) => {
+    const s = el.getAttribute('src');
+    if (s && s.indexOf('data:') !== 0) jobs.push(toDataURL(el.src).then((d) => el.setAttribute('src', d)));
+  });
+  [clone, ...clone.querySelectorAll('*')].forEach((el) => {
+    const bg = el.style.backgroundImage;if (!bg) return;
+    let m;const re = /url\(["']?([^"')]+)["']?\)/g;
+    while (m = re.exec(bg)) {
+      const tok = m[0],url = m[1];
+      if (url.indexOf('data:') === 0) continue;
+      jobs.push(toDataURL(url).then((d) => {el.style.backgroundImage = el.style.backgroundImage.split(tok).join('url("' + d + '")');}));
+    }
+  });
+  await Promise.all(jobs);
+
+  const xml = new XMLSerializer().serializeToString(clone);
+  const save = (blob, ext) => {
+    if (!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);a.download = name + '.' + ext;a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+
+  if (kind === 'html') {
+    const html = '<!doctype html><html><head><meta charset="utf-8"><title>' + name + '</title>' + (
+    fontCss ? '<style>' + fontCss + '</style>' : '') +
+    '</head><body style="margin:0">' + xml + '</body></html>';
+    return save(new Blob([html], { type: 'text/html' }), 'html');
+  }
+
+  // PNG: the SVG's own width/height must be the output resolution — an
+  // <img>-loaded SVG rasterizes at its intrinsic size, so sizing it at 1×
+  // and ctx.scale()-ing up would just upscale a 1× bitmap. viewBox maps the
+  // w×h foreignObject onto the px·w × px·h SVG canvas so the browser renders
+  // the HTML at full resolution.
+  const px = 3;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w * px + '" height="' + h * px +
+  '" viewBox="0 0 ' + w + ' ' + h + '"><foreignObject width="' + w + '" height="' + h + '">' + (
+  fontCss ? '<style><![CDATA[' + fontCss + ']]></style>' : '') + xml + '</foreignObject></svg>';
+  const img = new Image();
+  await new Promise((res, rej) => {
+    img.onload = res;img.onerror = () => rej(new Error('svg load failed'));
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+  const cv = document.createElement('canvas');
+  cv.width = w * px;cv.height = h * px;
+  cv.getContext('2d').drawImage(img, 0, 0);
+  cv.toBlob((blob) => save(blob, 'png'), 'image/png');
+}
+
+function DCArtboardFrame({ sectionId, artboard, label, order, onRename, onReorder, onFocus, onDelete }) {
+  const { id: rawId, label: rawLabel, width = 260, height = 480, children, style = {} } = artboard.props;
+  const id = rawId ?? rawLabel;
+  const ref = React.useRef(null);
+  const cardRef = React.useRef(null);
+  const menuRef = React.useRef(null);
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
+
+  // ⋯ menu: close on any outside pointerdown. Two-click delete lives inside
+  // the menu — first click arms the row, second commits; closing disarms.
+  React.useEffect(() => {
+    if (!menuOpen) {setConfirming(false);return;}
+    const off = (e) => {if (!menuRef.current || !menuRef.current.contains(e.target)) setMenuOpen(false);};
+    document.addEventListener('pointerdown', off, true);
+    return () => document.removeEventListener('pointerdown', off, true);
+  }, [menuOpen]);
+
+  const doExport = (kind) => {
+    setMenuOpen(false);
+    if (!cardRef.current) return;
+    const name = String(label || id || 'artboard').replace(/[^\w\s.-]+/g, '_');
+    dcExport(cardRef.current, width, height, name, kind).
+    catch((e) => console.error('[design-canvas] export failed:', e));
+  };
+
+  // Live drag-reorder: dragged card sticks to cursor; siblings slide into
+  // their would-be slots in real time via transforms. DOM order only
+  // changes on drop.
+  const onGripDown = (e) => {
+    e.preventDefault();e.stopPropagation();
+    const me = ref.current;
+    // translateX is applied in local (pre-scale) space but pointer deltas and
+    // getBoundingClientRect().left are screen-space — divide by the viewport's
+    // current scale so the dragged card tracks the cursor at any zoom level.
+    const scale = me.getBoundingClientRect().width / me.offsetWidth || 1;
+    const peers = Array.from(document.querySelectorAll(`[data-dc-section="${sectionId}"] [data-dc-slot]`));
+    const homes = peers.map((el) => ({ el, id: el.dataset.dcSlot, x: el.getBoundingClientRect().left }));
+    const slotXs = homes.map((h) => h.x);
+    const startIdx = order.indexOf(id);
+    const startX = e.clientX;
+    let liveOrder = order.slice();
+    me.classList.add('dc-dragging');
+
+    const layout = () => {
+      for (const h of homes) {
+        if (h.id === id) continue;
+        const slot = liveOrder.indexOf(h.id);
+        h.el.style.transform = `translateX(${(slotXs[slot] - h.x) / scale}px)`;
+      }
+    };
+
+    const move = (ev) => {
+      const dx = ev.clientX - startX;
+      me.style.transform = `translateX(${dx / scale}px)`;
+      const cur = homes[startIdx].x + dx;
+      let nearest = 0,best = Infinity;
+      for (let i = 0; i < slotXs.length; i++) {
+        const d = Math.abs(slotXs[i] - cur);
+        if (d < best) {best = d;nearest = i;}
+      }
+      if (liveOrder.indexOf(id) !== nearest) {
+        liveOrder = order.filter((k) => k !== id);
+        liveOrder.splice(nearest, 0, id);
+        layout();
+      }
+    };
+
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      const finalSlot = liveOrder.indexOf(id);
+      me.classList.remove('dc-dragging');
+      me.style.transform = `translateX(${(slotXs[finalSlot] - homes[startIdx].x) / scale}px)`;
+      // After the settle transition, kill transitions + clear transforms +
+      // commit the reorder in the same frame so there's no visual snap-back.
+      setTimeout(() => {
+        for (const h of homes) {h.el.style.transition = 'none';h.el.style.transform = '';}
+        if (liveOrder.join('|') !== order.join('|')) onReorder(liveOrder);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          for (const h of homes) h.el.style.transition = '';
+        }));
+      }, 180);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  };
+
+  return (
+    <div ref={ref} data-dc-slot={id} style={{ position: 'relative', flexShrink: 0 }}>
+      <div className="dc-header" data-noncommentable="" style={{ color: DC.label }} onPointerDown={(e) => e.stopPropagation()}>
+        <div className="dc-labelrow">
+          <div className="dc-grip" onPointerDown={onGripDown} title="Drag to reorder">
+            <svg width="9" height="13" viewBox="0 0 9 13" fill="currentColor"><circle cx="2" cy="2" r="1.1" /><circle cx="7" cy="2" r="1.1" /><circle cx="2" cy="6.5" r="1.1" /><circle cx="7" cy="6.5" r="1.1" /><circle cx="2" cy="11" r="1.1" /><circle cx="7" cy="11" r="1.1" /></svg>
+          </div>
+          <div className="dc-labeltext" onClick={onFocus} title="Click to focus">
+            <DCEditable value={label} onChange={onRename} onClick={(e) => e.stopPropagation()}
+            style={{ fontSize: 15, fontWeight: 500, color: DC.label, lineHeight: 1 }} />
+          </div>
+        </div>
+        <div className="dc-btns">
+          <div ref={menuRef} style={{ position: 'relative' }}>
+            <button className="dc-kebab" title="More" onClick={() => setMenuOpen((o) => !o)}>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><circle cx="2.5" cy="6" r="1.1" /><circle cx="6" cy="6" r="1.1" /><circle cx="9.5" cy="6" r="1.1" /></svg>
+            </button>
+            {menuOpen &&
+            <div className="dc-menu" onPointerDown={(e) => e.stopPropagation()}>
+                <button onClick={() => doExport('png')}>Download PNG</button>
+                <button onClick={() => doExport('html')}>Download HTML</button>
+                <hr />
+                <button className="dc-danger"
+              onClick={() => {if (confirming) {setMenuOpen(false);onDelete();} else setConfirming(true);}}>
+                  {confirming ? 'Click again to delete' : 'Delete'}
+                </button>
+              </div>
+            }
+          </div>
+          <button className="dc-expand" onClick={onFocus} title="Focus">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M7 1h4v4M5 11H1V7M11 1L7.5 4.5M1 11l3.5-3.5" /></svg>
+          </button>
+        </div>
+      </div>
+      <div ref={cardRef} className="dc-card"
+      style={{ borderRadius: 2, boxShadow: '0 1px 3px rgba(0,0,0,.08),0 4px 16px rgba(0,0,0,.06)', overflow: 'hidden', width, height, background: '#fff', ...style }}>
+        {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb', fontSize: 13, fontFamily: DC.font }}>{id}</div>}
+      </div>
+    </div>);
+
+}
+
+// Inline rename — commits on blur or Enter.
+function DCEditable({ value, onChange, style, tag = 'span', onClick }) {
+  const T = tag;
+  return (
+    <T className="dc-editable" contentEditable suppressContentEditableWarning
+    onClick={onClick}
+    onPointerDown={(e) => e.stopPropagation()}
+    onBlur={(e) => onChange && onChange(e.currentTarget.textContent)}
+    onKeyDown={(e) => {if (e.key === 'Enter') {e.preventDefault();e.currentTarget.blur();}}}
+    style={style}>{value}</T>);
+
+}
+
+// ─────────────────────────────────────────────────────────────
+// Focus mode — overlay one artboard; ←/→ within section, ↑/↓ across
+// sections, Esc or backdrop click to exit.
+// ─────────────────────────────────────────────────────────────
+function DCFocusOverlay({ entry, sectionMeta, sectionOrder }) {
+  const ctx = React.useContext(DCCtx);
+  const { sectionId, artboard } = entry;
+  const sec = ctx.section(sectionId);
+  const meta = sectionMeta[sectionId];
+  const peers = meta.slotIds;
+  const aid = artboard.props.id ?? artboard.props.label;
+  const idx = peers.indexOf(aid);
+  const secIdx = sectionOrder.indexOf(sectionId);
+
+  const go = (d) => {const n = peers[(idx + d + peers.length) % peers.length];if (n) ctx.setFocus(`${sectionId}/${n}`);};
+  const goSection = (d) => {
+    // Sections whose artboards are all deleted have slotIds:[] — step past
+    // them to the next non-empty section so ↑/↓ doesn't dead-end.
+    const n = sectionOrder.length;
+    for (let i = 1; i < n; i++) {
+      const ns = sectionOrder[((secIdx + d * i) % n + n) % n];
+      const first = sectionMeta[ns] && sectionMeta[ns].slotIds[0];
+      if (first) {ctx.setFocus(`${ns}/${first}`);return;}
+    }
+  };
+
+  React.useEffect(() => {
+    const k = (e) => {
+      if (e.key === 'ArrowLeft') {e.preventDefault();go(-1);}
+      if (e.key === 'ArrowRight') {e.preventDefault();go(1);}
+      if (e.key === 'ArrowUp') {e.preventDefault();goSection(-1);}
+      if (e.key === 'ArrowDown') {e.preventDefault();goSection(1);}
+    };
+    document.addEventListener('keydown', k);
+    return () => document.removeEventListener('keydown', k);
+  });
+
+  const { width = 260, height = 480, children } = artboard.props;
+  const [vp, setVp] = React.useState({ w: window.innerWidth, h: window.innerHeight });
+  React.useEffect(() => {const r = () => setVp({ w: window.innerWidth, h: window.innerHeight });window.addEventListener('resize', r);return () => window.removeEventListener('resize', r);}, []);
+  const scale = Math.max(0.1, Math.min((vp.w - 200) / width, (vp.h - 260) / height, 2));
+
+  const [ddOpen, setDd] = React.useState(false);
+  const Arrow = ({ dir, onClick }) =>
+  <button onClick={(e) => {e.stopPropagation();onClick();}}
+  style={{ position: 'absolute', top: '50%', [dir]: 28, transform: 'translateY(-50%)',
+    border: 'none', background: 'rgba(255,255,255,.08)', color: 'rgba(255,255,255,.9)',
+    width: 44, height: 44, borderRadius: 22, fontSize: 18, cursor: 'pointer',
+    display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'background .15s' }}
+  onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255,255,255,.18)'}
+  onMouseLeave={(e) => e.currentTarget.style.background = 'rgba(255,255,255,.08)'}>
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <path d={dir === 'left' ? 'M11 3L5 9l6 6' : 'M7 3l6 6-6 6'} /></svg>
+    </button>;
+
+
+  // Portal to body so position:fixed is the real viewport regardless of any
+  // transform on DesignCanvas's ancestors (including the canvas zoom itself).
+  return ReactDOM.createPortal(
+    <div onClick={() => ctx.setFocus(null)}
+    onWheel={(e) => e.preventDefault()}
+    style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'rgba(24,20,16,.6)', backdropFilter: 'blur(14px)',
+      fontFamily: DC.font, color: '#fff' }}>
+
+      {/* top bar: section dropdown (left) · close (right) */}
+      <div onClick={(e) => e.stopPropagation()}
+      style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 72, display: 'flex', alignItems: 'flex-start', padding: '16px 20px 0', gap: 16 }}>
+        <div style={{ position: 'relative' }}>
+          <button onClick={() => setDd((o) => !o)}
+          style={{ border: 'none', background: 'transparent', color: '#fff', cursor: 'pointer', padding: '6px 8px',
+            borderRadius: 6, textAlign: 'left', fontFamily: 'inherit' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 18, fontWeight: 600, letterSpacing: -0.3 }}>{meta.title}</span>
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" style={{ opacity: .7 }}><path d="M2 4l3.5 3.5L9 4" /></svg>
+            </span>
+            {meta.subtitle && <span style={{ display: 'block', fontSize: 13, opacity: .6, fontWeight: 400, marginTop: 2 }}>{meta.subtitle}</span>}
+          </button>
+          {ddOpen &&
+          <div style={{ position: 'absolute', top: '100%', left: 0, marginTop: 4, background: '#2a251f', borderRadius: 8,
+            boxShadow: '0 8px 32px rgba(0,0,0,.4)', padding: 4, minWidth: 200, zIndex: 10 }}>
+              {sectionOrder.filter((sid) => sectionMeta[sid].slotIds.length).map((sid) =>
+            <button key={sid} onClick={() => {setDd(false);const f = sectionMeta[sid].slotIds[0];if (f) ctx.setFocus(`${sid}/${f}`);}}
+            style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', cursor: 'pointer',
+              background: sid === sectionId ? 'rgba(255,255,255,.1)' : 'transparent', color: '#fff',
+              padding: '8px 12px', borderRadius: 5, fontSize: 14, fontWeight: sid === sectionId ? 600 : 400, fontFamily: 'inherit' }}>
+                  {sectionMeta[sid].title}
+                </button>
+            )}
+            </div>
+          }
+        </div>
+        <div style={{ flex: 1 }} />
+        <button onClick={() => ctx.setFocus(null)}
+        onMouseEnter={(e) => e.currentTarget.style.background = 'rgba(255,255,255,.12)'}
+        onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
+        style={{ border: 'none', background: 'transparent', color: 'rgba(255,255,255,.7)', width: 32, height: 32,
+          borderRadius: 16, fontSize: 20, cursor: 'pointer', lineHeight: 1, transition: 'background .12s' }}>×</button>
+      </div>
+
+      {/* card centered, label + index below — only the card itself stops
+             propagation so any backdrop click (including the margins around
+             the card) exits focus */}
+      <div
+        style={{ position: 'absolute', top: 64, bottom: 56, left: 100, right: 100, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
+        <div onClick={(e) => e.stopPropagation()} style={{ width: width * scale, height: height * scale, position: 'relative' }}>
+          <div style={{ width, height, transform: `scale(${scale})`, transformOrigin: 'top left', background: '#fff', borderRadius: 2, overflow: 'hidden',
+            boxShadow: '0 20px 80px rgba(0,0,0,.4)' }}>
+            {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb' }}>{aid}</div>}
+          </div>
+        </div>
+        <div onClick={(e) => e.stopPropagation()} style={{ fontSize: 14, fontWeight: 500, opacity: .85, textAlign: 'center' }}>
+          {(sec.labels || {})[aid] ?? artboard.props.label}
+          <span style={{ opacity: .5, marginLeft: 10, fontVariantNumeric: 'tabular-nums' }}>{idx + 1} / {peers.length}</span>
+        </div>
+      </div>
+
+      <Arrow dir="left" onClick={() => go(-1)} />
+      <Arrow dir="right" onClick={() => go(1)} />
+
+      {/* dots */}
+      <div onClick={(e) => e.stopPropagation()}
+      style={{ position: 'absolute', bottom: 20, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 8 }}>
+        {peers.map((p, i) =>
+        <button key={p} onClick={() => ctx.setFocus(`${sectionId}/${p}`)}
+        style={{ border: 'none', padding: 0, cursor: 'pointer', width: 6, height: 6, borderRadius: 3,
+          background: i === idx ? '#fff' : 'rgba(255,255,255,.3)' }} />
+        )}
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// Post-it — absolute-positioned sticky note
+// ─────────────────────────────────────────────────────────────
+function DCPostIt({ children, top, left, right, bottom, rotate = -2, width = 180 }) {
+  return (
+    <div style={{
+      position: 'absolute', top, left, right, bottom, width,
+      background: DC.postitBg, padding: '14px 16px',
+      fontFamily: '"Comic Sans MS", "Marker Felt", "Segoe Print", cursive',
+      fontSize: 14, lineHeight: 1.4, color: DC.postitText,
+      boxShadow: '0 2px 8px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.08)',
+      transform: `rotate(${rotate}deg)`,
+      zIndex: 5
+    }}>{children}</div>);
+
+}
+
+Object.assign(window, { DesignCanvas, DCSection, DCArtboard, DCPostIt });
+
+
+// Hand-drawn phone screens for Block 1 hero.
+// Each screen renders at canonical 240×428 inside a 252×440 bezel,
+// then the whole phone scales via parent CSS transform.
+
+const PHONE_W = 252;
+const PHONE_H = 524;
+const SCREEN_PAD = 6;
+const SCREEN_R = 36;
+
+// ─── Shared atoms ─────────────────────────────────────────────────────────
+
+function StatusBar({ tone = 'dark' }) {
+  const c = tone === 'dark' ? 'rgba(255,255,255,0.95)' : '#0F0F12';
+  return (
+    <div style={{
+      height: 26,
+      padding: '6px 18px 0',
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      fontSize: 9, fontWeight: 600, color: c,
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative', zIndex: 2
+    }}>
+      <span>9:41</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        {/* signal */}
+        <svg width="11" height="7" viewBox="0 0 11 7" fill={c}>
+          <rect x="0" y="5" width="2" height="2" rx="0.4" />
+          <rect x="3" y="3.5" width="2" height="3.5" rx="0.4" />
+          <rect x="6" y="2" width="2" height="5" rx="0.4" />
+          <rect x="9" y="0" width="2" height="7" rx="0.4" />
+        </svg>
+        {/* wifi */}
+        <svg width="11" height="8" viewBox="0 0 14 10" fill={c}>
+          <path d="M7 9.5 A1.5 1.5 0 0 1 7 9.5 Z" />
+          <path d="M3 6 Q7 2 11 6" stroke={c} strokeWidth="1.4" fill="none" />
+          <path d="M1 4 Q7 -1 13 4" stroke={c} strokeWidth="1.4" fill="none" />
+          <circle cx="7" cy="9" r="1" />
+        </svg>
+        {/* battery */}
+        <svg width="18" height="8" viewBox="0 0 22 10">
+          <rect x="0.5" y="0.5" width="19" height="9" rx="2" fill="none" stroke={c} strokeOpacity="0.55" />
+          <rect x="2" y="2" width="14" height="6" rx="1" fill={c} />
+          <rect x="20" y="3" width="1.5" height="4" rx="0.5" fill={c} fillOpacity="0.55" />
+        </svg>
+      </div>
+    </div>);
+
+}
+
+function HomeBar({ tone = 'light' }) {
+  return (
+    <div style={{
+      position: 'absolute', left: '50%', bottom: 6,
+      transform: 'translateX(-50%)',
+      width: 100, height: 4, borderRadius: 99,
+      background: tone === 'dark' ? 'rgba(255,255,255,0.7)' : 'rgba(15,15,18,0.55)'
+    }} />);
+
+}
+
+// ─── Phone bezel ──────────────────────────────────────────────────────────
+function PhoneBezel({ children }) {
+  return (
+    <div style={{
+      position: 'relative',
+      width: PHONE_W, height: PHONE_H,
+      borderRadius: 44,
+      background: 'linear-gradient(165deg, #2C2C32 0%, #15151B 55%, #050506 100%)',
+      padding: SCREEN_PAD,
+      boxShadow: `
+        inset 0 1px 0 rgba(255,255,255,0.08),
+        inset 0 0 0 1px rgba(255,255,255,0.04),
+        0 50px 80px -30px rgba(0,0,0,0.85),
+        0 22px 44px -16px rgba(0,0,0,0.7)
+      `
+    }}>
+      <div style={{
+        width: '100%', height: '100%',
+        borderRadius: SCREEN_R,
+        overflow: 'hidden',
+        background: '#000',
+        position: 'relative'
+      }}>
+        {children}
+        {/* dynamic island */}
+        <div style={{
+          position: 'absolute', top: 9, left: '50%',
+          transform: 'translateX(-50%)',
+          width: 78, height: 22, borderRadius: 99,
+          background: '#000',
+          zIndex: 3
+        }} />
+        {/* faint glass reflection */}
+        <div style={{
+          position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 4,
+          background: 'linear-gradient(165deg, rgba(255,255,255,0.06) 0%, transparent 18%)'
+        }} />
+      </div>
+    </div>);
+
+}
+
+// PhoneSlot — positions a phone on the hero canvas at any display size.
+function PhoneSlot({ children, displayWidth, rot = 0, x = 0, y = 0, z = 1 }) {
+  const scale = displayWidth / PHONE_W;
+  return (
+    <div style={{
+      position: 'absolute', left: x, top: y, zIndex: z,
+      width: PHONE_W * scale, height: PHONE_H * scale,
+      transform: `rotate(${rot}deg)`,
+      transformOrigin: 'center 50%'
+    }}>
+      <div style={{
+        transform: `scale(${scale})`,
+        transformOrigin: 'top left',
+        width: PHONE_W, height: PHONE_H
+      }}>
+        <PhoneBezel>{children}</PhoneBezel>
+      </div>
+    </div>);
+
+}
+
+// ─── 1. TAXI ─────────────────────────────────────────────────────────────
+function ScreenTaxi() {
+  const O = '#F2A23A';
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: '#0F0F12',
+      color: '#fff',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative'
+    }}>
+      <StatusBar tone="dark" />
+
+      {/* Map */}
+      <div style={{ position: 'relative', height: 210, overflow: 'hidden' }}>
+        <svg width="100%" height="100%" viewBox="0 0 240 210" preserveAspectRatio="none" style={{ display: 'block' }}>
+          <rect width="240" height="210" fill="#15151A" />
+          {/* roads */}
+          <path d="M-20 60 L260 95" stroke="#22222A" strokeWidth="14" />
+          <path d="M-20 130 L260 165" stroke="#22222A" strokeWidth="10" />
+          <path d="M40 -10 L100 230" stroke="#22222A" strokeWidth="10" />
+          <path d="M140 -10 L200 230" stroke="#22222A" strokeWidth="14" />
+          <path d="M-20 60 L260 95" stroke="#2D2D36" strokeWidth="1" />
+          <path d="M-20 130 L260 165" stroke="#2D2D36" strokeWidth="1" />
+          <path d="M40 -10 L100 230" stroke="#2D2D36" strokeWidth="1" />
+          <path d="M140 -10 L200 230" stroke="#2D2D36" strokeWidth="1" />
+          {/* labels */}
+          <g fontFamily="Onest" fontSize="6.5" fill="#3F3F48">
+            <text x="14" y="42">Park Rd</text>
+            <text x="170" y="65">Outer Cr</text>
+            <text x="60" y="120">Baker St</text>
+            <text x="115" y="155">A501</text>
+            <text x="170" y="190">York Ter</text>
+          </g>
+          {/* user pin */}
+          <circle cx="120" cy="115" r="6" fill={O} />
+          <circle cx="120" cy="115" r="2.4" fill="#0F0F12" />
+        </svg>
+        {/* recenter button */}
+        <div style={{
+          position: 'absolute', right: 10, bottom: 12,
+          width: 28, height: 28, borderRadius: 99,
+          background: '#1A1A21', border: '1px solid #2A2A33',
+          display: 'flex', alignItems: 'center', justifyContent: 'center'
+        }}>
+          <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#fff" strokeWidth="1.2">
+            <circle cx="6.5" cy="6.5" r="3" />
+            <path d="M6.5 0v2M6.5 11v2M0 6.5h2M11 6.5h2" />
+          </svg>
+        </div>
+      </div>
+
+      {/* Panel */}
+      <div style={{ padding: '12px 14px 0', background: '#0F0F12' }}>
+        {/* address rows */}
+        <div style={{ paddingBottom: 10, borderBottom: '1px solid #1F1F25' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <span style={{ width: 7, height: 7, borderRadius: 99, background: O }} />
+            <span style={{ fontSize: 10, color: 'rgba(255,255,255,0.88)' }}>Местоположение пользователя</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ width: 7, height: 7, borderRadius: 99, background: O, opacity: 0.5 }} />
+            <span style={{ fontSize: 10, color: 'rgba(255,255,255,0.55)' }}>Введите адрес</span>
+          </div>
+        </div>
+
+        {/* service tiles */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 6, marginTop: 10 }}>
+          {[
+          { n: 'Межгород', p: 'от 560 ₽', kind: 'car' },
+          { n: 'Доставка', p: 'от 150 ₽', kind: 'truck', active: true },
+          { n: 'Помощь', p: 'от 150 ₽', kind: 'hands' }].
+          map((s, i) =>
+          <div key={i} style={{
+            padding: '6px 3px 5px',
+            borderRadius: 7,
+            border: s.active ? '1px solid ' + O : '1px solid #1F1F25',
+            background: s.active ? 'rgba(242,162,58,0.08)' : 'transparent',
+            textAlign: 'center'
+          }}>
+              <div style={{
+              width: 28, height: 20, margin: '0 auto 3px',
+              display: 'flex', alignItems: 'center', justifyContent: 'center'
+            }}>
+                {s.kind === 'car' &&
+              <svg width="22" height="14" viewBox="0 0 30 18" fill={O}>
+                    <path d="M3 11 Q3 6 8 5 L22 5 Q27 6 27 11 L27 15 L24 15 Q24 17 22 17 Q20 17 20 15 L10 15 Q10 17 8 17 Q6 17 6 15 L3 15 Z" />
+                    <rect x="9" y="6" width="6" height="3.5" rx="0.8" fill="#0F0F12" />
+                    <rect x="16" y="6" width="6" height="3.5" rx="0.8" fill="#0F0F12" />
+                  </svg>
+              }
+                {s.kind === 'truck' &&
+              <svg width="22" height="14" viewBox="0 0 30 18" fill="#E2C56B">
+                    <rect x="2" y="4" width="14" height="10" rx="1" />
+                    <path d="M16 7 L22 7 L26 11 L26 14 L16 14 Z" />
+                    <circle cx="8" cy="15.5" r="2" fill="#0F0F12" />
+                    <circle cx="22" cy="15.5" r="2" fill="#0F0F12" />
+                  </svg>
+              }
+                {s.kind === 'hands' &&
+              <svg width="22" height="14" viewBox="0 0 30 18" fill="#D89A4E">
+                    <path d="M3 10 Q5 7 9 8 L13 9 L17 8 Q22 7 24 10 L27 13 L19 16 L13 14 L8 15 L3 13 Z" />
+                  </svg>
+              }
+              </div>
+              <div style={{ fontSize: 7.5, fontWeight: 600 }}>{s.n}</div>
+              <div style={{ fontSize: 7.5, color: 'rgba(255,255,255,0.55)' }}>{s.p}</div>
+            </div>
+          )}
+        </div>
+
+        {/* card row */}
+        <div style={{
+          marginTop: 10, padding: '8px 10px', borderRadius: 8,
+          background: '#1A1A21', display: 'flex', alignItems: 'center', justifyContent: 'space-between'
+        }}>
+          <span style={{ fontSize: 9.5, color: 'rgba(255,255,255,0.7)' }}>Добавить карту</span>
+          <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.35)' }}>›</span>
+        </div>
+
+        {/* CTA + filter */}
+        <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
+          <button style={{
+            flex: 1, padding: '11px', borderRadius: 8,
+            background: O, color: '#0F0F12', border: 'none',
+            fontWeight: 700, fontSize: 11, fontFamily: "'Onest', sans-serif"
+          }}>Уточнить детали</button>
+          <button style={{
+            width: 36, height: 36, borderRadius: 8,
+            background: '#1A1A21', color: '#fff', border: 'none',
+            display: 'flex', alignItems: 'center', justifyContent: 'center'
+          }}>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#fff" strokeWidth="1.5">
+              <line x1="2" y1="4" x2="12" y2="4" /><circle cx="9" cy="4" r="1.6" fill="#0F0F12" />
+              <line x1="2" y1="10" x2="12" y2="10" /><circle cx="5" cy="10" r="1.6" fill="#0F0F12" />
+            </svg>
+          </button>
+        </div>
+
+        {/* Tab bar */}
+        <div style={{
+          marginTop: 18,
+          display: 'flex', justifyContent: 'space-around',
+          paddingTop: 4
+        }}>
+          {[
+          { name: 'Карта', icon: 'M2 4l4-2 4 2 4-2v10l-4 2-4-2-4 2z', active: true },
+          { name: 'Заказы', icon: 'M3 2h10v12H3z M5 5h6 M5 8h6 M5 11h4' },
+          { name: 'Профиль', icon: 'M8 8a3 3 0 100-6 3 3 0 000 6z M2 15c0-3 3-5 6-5s6 2 6 5' }].
+          map((t) =>
+          <div key={t.name} style={{
+            textAlign: 'center',
+            color: t.active ? O : 'rgba(255,255,255,0.5)',
+            fontSize: 8
+          }}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3">
+                <path d={t.icon} />
+              </svg>
+              <div style={{ marginTop: 1 }}>{t.name}</div>
+            </div>
+          )}
+        </div>
+      </div>
+      <HomeBar tone="dark" />
+    </div>);
+
+}
+
+// ─── 2. FITNESS ──────────────────────────────────────────────────────────
+function ScreenFitness() {
+  const O = '#F58E26';
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: '#16161A',
+      color: '#fff',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative'
+    }}>
+      <StatusBar tone="dark" />
+
+      <div style={{ padding: '36px 16px 0' }}>
+        {/* header row */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{
+            width: 28, height: 28, borderRadius: 99,
+            background: '#1F1F25', display: 'flex', alignItems: 'center', justifyContent: 'center'
+          }}>
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.6">
+              <path d="M6.5 2L3 5l3.5 3" />
+            </svg>
+          </div>
+          <div style={{ fontWeight: 700, fontSize: 14, letterSpacing: '-0.01em' }}>
+            Верхняя часть тела
+          </div>
+        </div>
+
+        {/* exercise label */}
+        <div style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+          <div style={{ fontWeight: 700, fontSize: 12 }}>Отжимания</div>
+          <div style={{ fontSize: 9, color: 'rgba(255,255,255,0.45)' }}>3 из 4</div>
+        </div>
+
+        {/* video */}
+        <div style={{
+          marginTop: 8, height: 138, borderRadius: 10,
+          background: 'linear-gradient(135deg, #2E2A26 0%, #1A1815 100%)',
+          position: 'relative', overflow: 'hidden'
+        }}>
+          {/* abstract athlete silhouette */}
+          <svg width="100%" height="100%" viewBox="0 0 200 138" preserveAspectRatio="xMidYMid slice">
+            <defs>
+              <radialGradient id="fg1" cx="50%" cy="55%" r="60%">
+                <stop offset="0%" stopColor="#4A3E33" />
+                <stop offset="100%" stopColor="#1A1815" />
+              </radialGradient>
+            </defs>
+            <rect width="200" height="138" fill="url(#fg1)" />
+            {/* shoulder + arm shapes */}
+            <path d="M30 130 Q50 80 90 70 Q130 60 150 80 Q170 100 180 130 Z" fill="#3A322B" opacity="0.7" />
+            <path d="M70 130 Q85 95 110 92 Q130 90 145 110 Q155 125 160 130 Z" fill="#5A4A3E" opacity="0.55" />
+            {/* dumbbells */}
+            <rect x="135" y="92" width="14" height="6" rx="1" fill="#0F0E0C" />
+            <rect x="148" y="88" width="3" height="14" rx="1" fill="#0F0E0C" />
+          </svg>
+          {/* fullscreen icon */}
+          <div style={{
+            position: 'absolute', left: 8, top: 8,
+            width: 22, height: 22, borderRadius: 6, background: 'rgba(0,0,0,0.55)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center'
+          }}>
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.2">
+              <path d="M1 4V1h3 M9 4V1H6 M1 6v3h3 M9 6v3H6" />
+            </svg>
+          </div>
+          {/* play */}
+          <div style={{
+            position: 'absolute', left: '50%', top: '50%',
+            transform: 'translate(-50%,-50%)',
+            width: 38, height: 38, borderRadius: 99,
+            border: '1.5px solid #fff',
+            display: 'flex', alignItems: 'center', justifyContent: 'center'
+          }}>
+            <span style={{
+              display: 'inline-block',
+              width: 10, height: 12,
+              borderLeft: '4px solid #fff', borderRight: '4px solid #fff'
+            }} />
+          </div>
+          {/* progress + time */}
+          <div style={{
+            position: 'absolute', left: 8, right: 8, bottom: 8
+          }}>
+            <div style={{ height: 3, background: 'rgba(255,255,255,0.18)', borderRadius: 99, overflow: 'hidden' }}>
+              <div style={{ width: '12%', height: '100%', background: O }} />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 8, fontWeight: 600 }}>
+              <span>0:10</span><span>1:20</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Pause */}
+        <div style={{
+          marginTop: 10, height: 30, borderRadius: 99,
+          border: '1px solid #2A2A33',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+          fontSize: 10, color: 'rgba(255,255,255,0.85)'
+        }}>
+          <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 99, border: '1px solid rgba(255,255,255,0.7)', position: 'relative' }}>
+            <span style={{ position: 'absolute', left: 2.5, top: 2.5, width: 2, height: 4, background: 'rgba(255,255,255,0.7)' }} />
+            <span style={{ position: 'absolute', right: 2.5, top: 2.5, width: 2, height: 4, background: 'rgba(255,255,255,0.7)' }} />
+          </span>
+          Приостановить тренировку
+        </div>
+
+        {/* stats */}
+        <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 5 }}>
+          {[
+          { v: '3', l: 'Подхода' }, { v: '10', l: 'Повторений' }, { v: '10', l: 'Вес (кг)' }].
+          map((s, i) =>
+          <div key={i} style={{
+            padding: '7px 4px', borderRadius: 8, border: '1px solid #2A2A33', textAlign: 'center'
+          }}>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>{s.v}</div>
+              <div style={{ fontSize: 7.5, color: 'rgba(255,255,255,0.55)' }}>{s.l}</div>
+            </div>
+          )}
+        </div>
+
+        {/* description preview */}
+        <div style={{ marginTop: 9, fontSize: 8.5, lineHeight: 1.35, color: 'rgba(255,255,255,0.45)' }}>
+          Лягте на скамью и возьмите гантели в руки. Вытяните руки вертикально над грудью, затем медленно опустите.
+        </div>
+
+        {/* buttons */}
+        <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
+          <button style={{
+            flex: 1, padding: '9px', borderRadius: 99,
+            background: 'transparent', border: '1px solid #2A2A33',
+            color: 'rgba(255,255,255,0.5)', fontSize: 10, fontFamily: "'Onest', sans-serif"
+          }}>‹ Назад</button>
+          <button style={{
+            flex: 1, padding: '9px', borderRadius: 99,
+            background: O, border: 'none', color: '#0F0F12',
+            fontSize: 10, fontWeight: 700, fontFamily: "'Onest', sans-serif"
+          }}>Следующее ›</button>
+        </div>
+      </div>
+      <HomeBar tone="dark" />
+    </div>);
+
+}
+
+// ─── 3. FURNITURE ────────────────────────────────────────────────────────
+function ScreenFurniture() {
+  const NAVY = '#1F2A55';
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: '#FAFAFA',
+      color: '#0F0F12',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative'
+    }}>
+      <StatusBar tone="light" />
+
+      <div style={{ padding: '36px 14px 0' }}>
+        {/* header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>Иван Иванов</div>
+            <div style={{ fontSize: 9, color: '#7A7A82', display: 'flex', alignItems: 'center', gap: 3 }}>
+              Москва, Московская обл.
+              <svg width="6" height="4" viewBox="0 0 6 4" fill="#7A7A82"><path d="M0 0l3 4 3-4z" /></svg>
+            </div>
+          </div>
+          <div style={{
+            width: 28, height: 28, borderRadius: 99, background: '#fff',
+            border: '1px solid #ECECEC',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative'
+          }}>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="#0F0F12" strokeWidth="1.4">
+              <path d="M8 2a4 4 0 014 4v3l1.5 2H2.5L4 9V6a4 4 0 014-4z M6 13a2 2 0 004 0" />
+            </svg>
+            <span style={{ position: 'absolute', top: 4, right: 5, width: 5, height: 5, borderRadius: 99, background: '#F04438' }} />
+          </div>
+        </div>
+
+        {/* promo banner */}
+        <div style={{
+          marginTop: 10, padding: '10px 12px',
+          borderRadius: 12,
+          background: '#E9E9EE',
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+          position: 'relative', overflow: 'hidden'
+        }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 16, lineHeight: 1 }}>30%</div>
+            <div style={{ fontSize: 9, fontWeight: 600, marginTop: 4 }}>Специальное<br />предложение</div>
+            <div style={{ fontSize: 7, color: '#7A7A82', marginTop: 2 }}>Получите скидку на товар</div>
+          </div>
+          {/* sofa shape */}
+          <svg width="64" height="40" viewBox="0 0 64 40">
+            <path d="M4 26 Q4 14 16 14 L48 14 Q60 14 60 26 L60 32 Q60 36 56 36 L54 36 L54 32 L10 32 L10 36 L8 36 Q4 36 4 32 Z" fill="#5A6A8C" />
+            <path d="M10 26 L54 26 L54 22 Q54 18 50 18 L14 18 Q10 18 10 22 Z" fill="#7889AB" />
+          </svg>
+          {/* dots */}
+          <div style={{ position: 'absolute', left: 12, bottom: 4, display: 'flex', gap: 3 }}>
+            <span style={{ width: 9, height: 3, borderRadius: 99, background: '#0F0F12' }} />
+            <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+            <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+            <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+          </div>
+        </div>
+
+        {/* category grid */}
+        <div style={{ marginTop: 12, display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 4, rowGap: 8 }}>
+          {[
+          { label: 'Столы', shape: <><circle cx="14" cy="9" r="7" fill="#3A2818" /><rect x="10" y="11" width="2" height="6" fill="#3A2818" /><rect x="16" y="11" width="2" height="6" fill="#3A2818" /></> },
+          { label: 'Стулья', shape: <><rect x="7" y="3" width="14" height="10" rx="3" fill="#C2A37C" /><rect x="7" y="13" width="14" height="3" fill="#9B8466" /><rect x="8" y="16" width="2" height="6" fill="#9B8466" /><rect x="18" y="16" width="2" height="6" fill="#9B8466" /></> },
+          { label: 'Кресла', shape: <><path d="M6 7 Q6 3 10 3 L18 3 Q22 3 22 7 L22 14 L6 14 Z" fill="#6E97AF" /><rect x="6" y="14" width="16" height="3" fill="#4E7384" /></> },
+          { label: 'Шкафы', shape: <><rect x="6" y="3" width="16" height="18" rx="1" fill="#3A2818" /><line x1="14" y1="3" x2="14" y2="21" stroke="#5C3F26" /></> },
+          { label: 'Пуфы', shape: <><ellipse cx="14" cy="14" rx="9" ry="3" fill="#D4AF3A" /><path d="M5 14 Q5 6 14 6 Q23 6 23 14 Z" fill="#E0BE49" /></> },
+          { label: 'Малогаб.', shape: <><rect x="6" y="9" width="16" height="9" rx="1.5" fill="#8C8C92" /><rect x="6" y="6" width="16" height="4" rx="1" fill="#A8A8AE" /></> },
+          { label: 'Диваны', shape: <><rect x="4" y="9" width="20" height="8" rx="1.5" fill="#5C7547" /><rect x="6" y="6" width="16" height="4" rx="1" fill="#7E9760" /></> },
+          { label: 'Кровати', shape: <><rect x="4" y="10" width="20" height="9" rx="1" fill="#A87787" /><rect x="4" y="14" width="20" height="2" fill="#8C5D6C" /></> }].
+          map((c, i) =>
+          <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+              <div style={{
+              width: 36, height: 36, borderRadius: 99, background: '#F2F2F4',
+              display: 'flex', alignItems: 'center', justifyContent: 'center'
+            }}>
+                <svg width="28" height="24" viewBox="0 0 28 24">{c.shape}</svg>
+              </div>
+              <div style={{ fontSize: 7.5, color: '#0F0F12' }}>{c.label}</div>
+            </div>
+          )}
+        </div>
+
+        {/* filter chips */}
+        <div style={{ marginTop: 10, display: 'flex', gap: 5 }}>
+          {[
+          { l: 'Категории', icon: 'M2 3h10M2 7h10M2 11h10' },
+          { l: 'Фильтры', icon: 'M2 3h10M3 7h8M5 11h4' },
+          { l: 'Сортировать', icon: 'M3 3v8M3 11l-2-2M3 11l2-2M9 11V3M9 3l-2 2M9 3l2 2' }].
+          map((c, i) =>
+          <div key={i} style={{
+            padding: '5px 8px', borderRadius: 99, background: '#fff',
+            border: '1px solid #ECECEC',
+            fontSize: 8, color: '#0F0F12',
+            display: 'flex', alignItems: 'center', gap: 4
+          }}>
+              <svg width="9" height="9" viewBox="0 0 14 14" fill="none" stroke="#0F0F12" strokeWidth="1.4">
+                <path d={c.icon} />
+              </svg>
+              {c.l}
+            </div>
+          )}
+        </div>
+
+        {/* new section */}
+        <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+          <div style={{ fontWeight: 700, fontSize: 12 }}>Новинки</div>
+          <div style={{ fontSize: 9, color: '#7A7A82', display: 'flex', alignItems: 'center', gap: 3 }}>
+            Все <span>→</span>
+          </div>
+        </div>
+        <div style={{ marginTop: 6, display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 5 }}>
+          {[
+          <rect x="6" y="20" width="36" height="14" rx="2" fill="#7A7A82" />,
+          <ellipse cx="24" cy="30" rx="14" ry="6" fill="#5A78A8" />,
+          <ellipse cx="24" cy="30" rx="12" ry="6" fill="#D6D6DA" />].
+          map((shape, i) =>
+          <div key={i} style={{ background: '#F2F2F4', borderRadius: 8, height: 46, position: 'relative', overflow: 'hidden' }}>
+              <svg width="100%" height="100%" viewBox="0 0 48 46">{shape}</svg>
+              <span style={{ position: 'absolute', top: 4, right: 4, width: 12, height: 12, borderRadius: 99, background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <svg width="7" height="7" viewBox="0 0 10 10" fill="none" stroke="#0F0F12" strokeWidth="1.2"><path d="M5 8l-3-3a2 2 0 113-3 2 2 0 113 3z" /></svg>
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Tab bar */}
+      <div style={{
+        position: 'absolute', left: 0, right: 0, bottom: 0,
+        padding: '6px 10px 16px', background: '#fff', borderTop: '1px solid #ECECEC',
+        display: 'flex', justifyContent: 'space-around'
+      }}>
+        {[
+        { l: 'Главная', i: 'M2 7l6-5 6 5v7H2z', a: true },
+        { l: 'Избранное', i: 'M8 13l-5-4a2.5 2.5 0 113.5-3.5L8 7l1.5-1.5A2.5 2.5 0 1113 9z' },
+        { l: 'Корзина', i: 'M2 3h2l1 8h7l1-5H6' },
+        { l: 'Чаты', i: 'M2 4a2 2 0 012-2h8a2 2 0 012 2v5a2 2 0 01-2 2H6l-3 3z' },
+        { l: 'Профиль', i: 'M8 8a3 3 0 100-6 3 3 0 000 6z M2 15c0-3 3-5 6-5s6 2 6 5' }].
+        map((t) =>
+        <div key={t.l} style={{
+          textAlign: 'center',
+          color: t.a ? NAVY : '#9A9AA0',
+          fontSize: 7.5
+        }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3">
+              <path d={t.i} />
+            </svg>
+            <div style={{ marginTop: 1 }}>{t.l}</div>
+          </div>
+        )}
+      </div>
+      <HomeBar tone="light" />
+    </div>);
+
+}
+
+// ─── 4. REPAIR ───────────────────────────────────────────────────────────
+function ScreenRepair() {
+  const O = '#F58E26';
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: '#F2F2F4',
+      color: '#0F0F12',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative'
+    }}>
+      <StatusBar tone="light" />
+
+      <div style={{ padding: '34px 14px 0' }}>
+        {/* header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0 10px' }}>
+          <div style={{ fontWeight: 700, fontSize: 14 }}>Список заказов</div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#0F0F12" strokeWidth="1.5">
+              <rect x="2" y="2" width="10" height="10" rx="1" /><path d="M7 2v10M2 7h10" />
+            </svg>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="#0F0F12">
+              <path d="M2 3h10l-3 4v5l-4-1V7z" />
+            </svg>
+          </div>
+        </div>
+
+        {/* order cards */}
+        {[
+        { title: 'Монтаж окон и дверей', price: '25 000 RUB', status: true, color: '#7A88A0' },
+        { title: 'Благоустройство территории', price: '15 000 RUB', color: '#A38678' }].
+        map((o, i) =>
+        <div key={i} style={{
+          background: '#fff', borderRadius: 10, padding: 10,
+          marginBottom: 7,
+          boxShadow: '0 2px 6px -2px rgba(0,0,0,0.06)'
+        }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 8, color: '#7A7A82' }}>
+                <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="#7A7A82" strokeWidth="1"><circle cx="5" cy="5" r="4" /><path d="M5 2.5V5l1.5 1.5" /></svg>
+                2 часа назад
+              </div>
+              {o.status &&
+            <div style={{
+              padding: '2px 7px', borderRadius: 99,
+              background: 'rgba(245,142,38,0.15)', color: O,
+              fontSize: 7, fontWeight: 600
+            }}>На рассмотрении</div>
+            }
+            </div>
+            {/* fake photo */}
+            <div style={{
+            height: 64, borderRadius: 6, marginBottom: 7,
+            background: `linear-gradient(135deg, ${o.color} 0%, ${o.color}88 100%)`,
+            position: 'relative', overflow: 'hidden'
+          }}>
+              <svg width="100%" height="100%" viewBox="0 0 200 64" preserveAspectRatio="none">
+                <rect x="20" y="6" width="50" height="40" fill="rgba(255,255,255,0.2)" />
+                <rect x="22" y="8" width="22" height="36" fill="rgba(255,255,255,0.4)" />
+                <rect x="46" y="8" width="22" height="36" fill="rgba(255,255,255,0.4)" />
+                <rect x="80" y="14" width="60" height="32" fill="rgba(255,255,255,0.15)" />
+                <rect x="0" y="50" width="200" height="14" fill="rgba(0,0,0,0.2)" />
+              </svg>
+            </div>
+            <div style={{ fontWeight: 700, fontSize: 11, marginBottom: 4 }}>{o.title}</div>
+            <div style={{
+            display: 'inline-block', padding: '2px 7px', borderRadius: 99,
+            border: '1px solid #ECECEC', fontSize: 7, color: '#0F0F12'
+          }}>Ремонтно-строительные работы</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 7 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 8.5, color: '#0F0F12' }}>
+                <svg width="9" height="9" viewBox="0 0 10 10" fill="#0F0F12"><path d="M5 0a3 3 0 00-3 3c0 2 3 5 3 5s3-3 3-5a3 3 0 00-3-3z" /></svg>
+                Москва
+              </div>
+              <div style={{ fontWeight: 700, fontSize: 9 }}>{o.price}</div>
+            </div>
+          </div>
+        )}
+
+        {/* + button */}
+        <div style={{
+          position: 'absolute', right: 22, bottom: 80,
+          width: 36, height: 36, borderRadius: 99,
+          background: O,
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          boxShadow: '0 8px 16px -4px rgba(245,142,38,0.45)'
+        }}>
+          <svg width="14" height="14" viewBox="0 0 14 14" stroke="#fff" strokeWidth="2"><line x1="7" y1="2" x2="7" y2="12" /><line x1="2" y1="7" x2="12" y2="7" /></svg>
+        </div>
+      </div>
+
+      {/* Tab bar */}
+      <div style={{
+        position: 'absolute', left: 0, right: 0, bottom: 0,
+        padding: '6px 10px 16px', background: '#fff', borderTop: '1px solid #ECECEC',
+        display: 'flex', justifyContent: 'space-around'
+      }}>
+        {[
+        { l: 'Поиск', i: 'M11 11l3 3 M2 7a5 5 0 1010 0 5 5 0 00-10 0z', a: true },
+        { l: 'Исполнители', i: 'M5 5a2 2 0 100-4 2 2 0 000 4z M11 5a2 2 0 100-4 2 2 0 000 4z M1 13c0-2 2-4 4-4M9 13c0-2 2-4 4-4' },
+        { l: 'Заказы', i: 'M3 2h10v12H3z M5 5h6M5 8h6M5 11h4' },
+        { l: 'Чат', i: 'M2 4a2 2 0 012-2h8a2 2 0 012 2v5a2 2 0 01-2 2H6l-3 3z' },
+        { l: 'Профиль', i: 'M8 8a3 3 0 100-6 3 3 0 000 6z M2 15c0-3 3-5 6-5s6 2 6 5' }].
+        map((t) =>
+        <div key={t.l} style={{
+          textAlign: 'center',
+          color: t.a ? O : '#9A9AA0',
+          fontSize: 7.5,
+          display: 'flex', flexDirection: 'column', alignItems: 'center'
+        }}>
+            {t.a && <div style={{ width: 18, height: 18, borderRadius: 99, background: 'rgba(245,142,38,0.15)', position: 'absolute', marginTop: -1 }} />}
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" style={{ position: 'relative' }}>
+              <path d={t.i} />
+            </svg>
+            <div style={{ marginTop: 1, position: 'relative' }}>{t.l}</div>
+          </div>
+        )}
+      </div>
+      <HomeBar tone="light" />
+    </div>);
+
+}
+
+// ─── 5. TENNIS ───────────────────────────────────────────────────────────
+function ScreenTennis() {
+  const G = '#2BA847';
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: '#F4F5F6',
+      color: '#0F0F12',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative'
+    }}>
+      <StatusBar tone="light" />
+
+      <div style={{ padding: '34px 12px 0' }}>
+        {/* banner */}
+        <div style={{
+          height: 56, borderRadius: 10,
+          background: 'linear-gradient(120deg, #6FCE3F 0%, #2BA847 100%)',
+          position: 'relative', overflow: 'hidden',
+          padding: '8px 10px'
+        }}>
+          {/* NEW GAME chip */}
+          <div style={{
+            position: 'absolute', left: 8, top: 6,
+            padding: '2px 6px', borderRadius: 99,
+            background: '#0F0F12', color: '#fff',
+            fontSize: 6, fontWeight: 700, letterSpacing: '0.05em'
+          }}>NEW GAME</div>
+          {/* ball */}
+          <svg width="40" height="40" viewBox="0 0 40 40" style={{ position: 'absolute', left: 14, bottom: 4 }}>
+            <circle cx="20" cy="20" r="16" fill="#E2F542" stroke="#0F0F12" strokeWidth="0.5" />
+            <path d="M5 14 Q20 22 35 14" stroke="#fff" strokeWidth="1.5" fill="none" />
+            <path d="M5 26 Q20 18 35 26" stroke="#fff" strokeWidth="1.5" fill="none" />
+          </svg>
+          {/* net pattern */}
+          <svg width="50" height="40" viewBox="0 0 50 40" style={{ position: 'absolute', right: 60, top: 8, opacity: 0.5 }}>
+            <g stroke="#fff" strokeWidth="0.6">
+              <line x1="0" y1="8" x2="50" y2="8" />
+              <line x1="0" y1="16" x2="50" y2="16" />
+              <line x1="0" y1="24" x2="50" y2="24" />
+              <line x1="8" y1="0" x2="8" y2="40" />
+              <line x1="20" y1="0" x2="20" y2="40" />
+              <line x1="32" y1="0" x2="32" y2="40" />
+              <line x1="44" y1="0" x2="44" y2="40" />
+            </g>
+          </svg>
+          {/* title */}
+          <div style={{
+            position: 'absolute', right: 10, top: 8,
+            color: '#fff', fontWeight: 800, fontSize: 14, lineHeight: 1.1, textAlign: 'right',
+            fontFamily: "'Unbounded', sans-serif", letterSpacing: '-0.01em'
+          }}>
+            LET'S PLAY<br />TENNIS
+          </div>
+        </div>
+
+        {/* dots */}
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 3, marginTop: 5 }}>
+          <span style={{ width: 9, height: 3, borderRadius: 99, background: G }} />
+          <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+          <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+          <span style={{ width: 3, height: 3, borderRadius: 99, background: '#C7C7CD' }} />
+        </div>
+
+        {/* 3 action cards */}
+        <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+          <div style={{ background: '#fff', borderRadius: 8, padding: 7 }}>
+            <div style={{ width: 18, height: 18, borderRadius: 5, background: 'rgba(43,168,71,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 4 }}>
+              <svg width="10" height="10" viewBox="0 0 10 10" stroke={G} strokeWidth="1.5"><line x1="5" y1="2" x2="5" y2="8" /><line x1="2" y1="5" x2="8" y2="5" /></svg>
+            </div>
+            <div style={{ fontWeight: 700, fontSize: 9 }}>Создать игру</div>
+            <div style={{ fontSize: 7, color: '#7A7A82', marginTop: 1 }}>Организуйте матч</div>
+          </div>
+          <div style={{ background: '#fff', borderRadius: 8, padding: 7 }}>
+            <div style={{ width: 18, height: 18, borderRadius: 5, background: '#E8F1FB', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 4 }}>
+              <svg width="10" height="10" viewBox="0 0 10 10" stroke="#2C6FB6" strokeWidth="1.5" fill="none"><circle cx="4.5" cy="4.5" r="3" /><path d="M7 7l2 2" /></svg>
+            </div>
+            <div style={{ fontWeight: 700, fontSize: 9 }}>Найти игру</div>
+            <div style={{ fontSize: 7, color: '#7A7A82', marginTop: 1 }}>Присоединиться</div>
+          </div>
+          <div style={{ background: '#fff', borderRadius: 8, padding: 7, gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ width: 18, height: 18, borderRadius: 5, background: '#F58E26', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <svg width="10" height="10" viewBox="0 0 10 10" stroke="#fff" fill="none" strokeWidth="1.4"><rect x="1.5" y="2" width="7" height="6.5" rx="0.5" /><line x1="3" y1="0.5" x2="3" y2="2" /><line x1="7" y1="0.5" x2="7" y2="2" /><line x1="1.5" y1="4" x2="8.5" y2="4" /></svg>
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 9 }}>Забронировать корт</div>
+              <div style={{ fontSize: 7, color: '#7A7A82' }}>Простая бронь без проблем</div>
+            </div>
+          </div>
+        </div>
+
+        {/* upcoming */}
+        <div style={{ marginTop: 8, background: '#fff', borderRadius: 8, padding: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+            <div style={{ fontWeight: 700, fontSize: 9.5 }}>Ближайшие игры</div>
+            <div style={{ fontSize: 8, color: G, fontWeight: 600 }}>Все игры ›</div>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+            <div>
+              <div style={{ fontSize: 9, fontWeight: 700, marginBottom: 2 }}>
+                <span style={{ fontSize: 12 }}>19:00</span> <span style={{ color: '#7A7A82', fontWeight: 400 }}>Сегодня</span>
+              </div>
+              <div style={{ fontSize: 7.5, color: '#7A7A82' }}>Корт №3 · Уровень D+ · Анна</div>
+              <div style={{ marginTop: 3, display: 'flex', gap: -2 }}>
+                {['#E0B8A0', '#C7A77E', '#B89A8C', '#A88'].map((c, i) =>
+                <div key={i} style={{
+                  width: 12, height: 12, borderRadius: 99, background: c,
+                  border: '1.5px solid #fff', marginLeft: i ? -3 : 0
+                }} />
+                )}
+              </div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <div style={{
+                display: 'inline-block', padding: '1px 5px', borderRadius: 99,
+                background: '#E8F1FB', color: '#2C6FB6', fontSize: 6.5, fontWeight: 600
+              }}>Я участник</div>
+              <div style={{ fontSize: 7.5, color: '#0F0F12', marginTop: 4 }}>4/4 игрока</div>
+            </div>
+          </div>
+        </div>
+
+        {/* my bookings */}
+        <div style={{ marginTop: 6, background: '#fff', borderRadius: 8, padding: 8 }}>
+          <div style={{ fontWeight: 700, fontSize: 9.5, marginBottom: 4 }}>Мои брони</div>
+          <div style={{ fontSize: 9, fontWeight: 700, display: 'flex', justifyContent: 'space-between' }}>
+            <span><span style={{ fontSize: 12 }}>9:00</span> <span style={{ color: '#7A7A82', fontWeight: 400 }}>Сегодня</span></span>
+            <span style={{
+              display: 'inline-flex', alignItems: 'center', gap: 3,
+              padding: '1px 6px', borderRadius: 99,
+              background: 'rgba(43,168,71,0.15)', color: G, fontSize: 6.5
+            }}>
+              <span style={{ width: 4, height: 4, borderRadius: 99, background: G }} />
+              Активна
+            </span>
+          </div>
+          <div style={{ fontSize: 7.5, color: '#7A7A82', marginTop: 2 }}>Корт №1 · Бронь на 1 час · #B1247</div>
+          <div style={{ fontSize: 7.5, color: G, marginTop: 2 }}>● Начинается через 1 час</div>
+          <div style={{ marginTop: 6, display: 'flex', gap: 5 }}>
+            <button style={{
+              flex: 1, padding: '6px', borderRadius: 99,
+              background: 'rgba(43,168,71,0.12)', color: G, border: 'none',
+              fontSize: 8, fontWeight: 700, fontFamily: "'Onest', sans-serif"
+            }}>Показать QR-код</button>
+            <button style={{
+              padding: '6px 12px', borderRadius: 99,
+              background: '#F2F2F4', color: '#0F0F12', border: 'none',
+              fontSize: 8, fontWeight: 700, fontFamily: "'Onest', sans-serif"
+            }}>Отменить</button>
+          </div>
+        </div>
+      </div>
+
+      {/* Tab bar */}
+      <div style={{
+        position: 'absolute', left: 0, right: 0, bottom: 0,
+        padding: '6px 8px 16px', background: '#fff', borderTop: '1px solid #ECECEC',
+        display: 'flex', justifyContent: 'space-around'
+      }}>
+        {[
+        { l: 'Главная', i: 'M2 7l6-5 6 5v7H2z', a: true },
+        { l: 'Игры', i: 'M3 3l10 10 M13 3L3 13' },
+        { l: 'Магазин', i: 'M2 5h12l-1 8H3z M5 5V3a3 3 0 016 0v2' },
+        { l: 'Чаты', i: 'M2 4a2 2 0 012-2h8a2 2 0 012 2v5a2 2 0 01-2 2H6l-3 3z' },
+        { l: 'Профиль', i: 'M8 8a3 3 0 100-6 3 3 0 000 6z M2 15c0-3 3-5 6-5s6 2 6 5' }].
+        map((t) =>
+        <div key={t.l} style={{
+          textAlign: 'center',
+          color: t.a ? G : '#9A9AA0',
+          fontSize: 7.5
+        }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3">
+              <path d={t.i} />
+            </svg>
+            <div style={{ marginTop: 1 }}>{t.l}</div>
+          </div>
+        )}
+      </div>
+      <HomeBar tone="light" />
+    </div>);
+
+}
+
+Object.assign(window, {
+  PhoneSlot, PhoneBezel,
+  ScreenTaxi, ScreenFitness, ScreenFurniture, ScreenRepair, ScreenTennis
+});
+
+// Block 1 · HERO — uses hand-drawn JSX screens (no PNG mocks).
+
+const HERO_COPY = {
+  h1A: 'Превращаем идею',
+  h1B: 'в приложение,',
+  h1C: 'которое приносит',
+  h1D: 'деньги',
+  cta: 'Обсудить проект',
+  metrics: [
+  { value: '5 месяцев', unit: '', label: 'средняя окупаемость наших проектов' },
+  { value: '500—2 000', unit: '', label: 'органических установок в первые месяцы' },
+  { value: '1 000 000+', unit: '', label: 'пользователей выдерживает архитектура' }]
+
+};
+
+function CornerMark() {
+  return (
+    <div style={{
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      width: 44, height: 44, borderRadius: 999,
+      border: '1px solid rgba(255,255,255,0.18)',
+      color: '#F2F2EE'
+    }}>
+      <svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+        <line x1="1" y1="3" x2="17" y2="3" />
+        <line x1="1" y1="11" x2="17" y2="11" />
+      </svg>
+    </div>);
+
+}
+
+function HeroV2() {
+  const PHONES = [
+  { Cmp: ScreenFurniture, x: 530, y: 165, w: 210, rot: -10, z: 1 },
+  { Cmp: ScreenFitness, x: 680, y: 100, w: 234, rot: -4, z: 2 },
+  { Cmp: ScreenTaxi, x: 860, y: 18, w: 264, rot: 0, z: 4 },
+  { Cmp: ScreenRepair, x: 1058, y: 100, w: 234, rot: 5, z: 2 },
+  { Cmp: ScreenTennis, x: 1218, y: 165, w: 210, rot: 11, z: 1 }];
+
+
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'linear-gradient(160deg, #5C5C46 0%, #444530 45%, #313327 100%)',
+      color: '#F2F2EE',
+      fontFamily: "'Onest', sans-serif",
+      padding: '40px 60px 36px',
+      position: 'relative',
+      overflow: 'hidden'
+    }}>
+      <div style={{
+        position: 'absolute', inset: 0, pointerEvents: 'none', opacity: 0.45, mixBlendMode: 'overlay',
+        backgroundImage: `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/><feColorMatrix values='0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0.5 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>")`
+      }} />
+
+      {/* TOP NAV */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', position: 'relative', zIndex: 20 }}>
+        <div style={{ fontFamily: "'Unbounded', sans-serif", fontWeight: 600, fontSize: 20, letterSpacing: '-0.02em' }}>
+          studio<span style={{ color: '#C8FF34' }}>.</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 28 }}>
+          {['Услуги', 'Кейсы', 'Команда', 'Контакты'].map((x) =>
+          <span key={x} style={{ fontSize: 14, color: 'rgba(242,242,238,0.78)' }}>{x}</span>
+          )}
+          <CornerMark />
+        </div>
+      </div>
+
+      {/* MAIN HERO ZONE */}
+      <div style={{ position: 'relative', marginTop: 36, height: 600 }}>
+        {/* Phones */}
+        {PHONES.map((p, i) =>
+        <PhoneSlot key={i} displayWidth={p.w} rot={p.rot} x={p.x} y={p.y} z={p.z}>
+            <p.Cmp />
+          </PhoneSlot>
+        )}
+
+        {/* legibility vignette under headline */}
+        <div style={{
+          position: 'absolute', left: -60, top: 60, width: 760, height: 480, zIndex: 5,
+          pointerEvents: 'none',
+          background: 'radial-gradient(60% 50% at 28% 50%, rgba(5,5,6,0.85) 0%, rgba(5,5,6,0.55) 40%, transparent 75%)',
+          filter: 'blur(8px)'
+        }} />
+
+        {/* Headline */}
+        <h1 style={{
+          position: 'relative', zIndex: 10,
+          fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+          fontSize: 86, lineHeight: 1.0, letterSpacing: '-0.04em',
+          margin: 0, color: '#F2F2EE',
+          maxWidth: 720,
+          textShadow: '0 4px 28px rgba(0,0,0,0.85), 0 0 60px rgba(0,0,0,0.6)'
+        }}>
+          {HERO_COPY.h1A}<br />
+          {HERO_COPY.h1B}<br />
+          {HERO_COPY.h1C}<br />
+          <span style={{
+            display: 'inline-block',
+            background: '#C8FF34',
+            color: '#0A0A0B',
+            fontStyle: 'italic', fontWeight: 500,
+            padding: '0 18px 12px',
+            marginTop: 6,
+            lineHeight: 1.0,
+            textShadow: 'none'
+          }}>
+            {HERO_COPY.h1D}
+          </span>
+        </h1>
+      </div>
+
+      {/* METRICS row */}
+      <div style={{
+        position: 'absolute', left: 60, right: 60, bottom: 36,
+        borderTop: '1px solid rgba(242,242,238,0.14)',
+        paddingTop: 22,
+        display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 32,
+        zIndex: 10
+      }}>
+        {HERO_COPY.metrics.map((m, i) =>
+        <div key={i} style={{
+          display: 'flex', flexDirection: 'column', gap: 6,
+          borderLeft: i === 0 ? 'none' : '1px solid rgba(242,242,238,0.10)',
+          paddingLeft: i === 0 ? 0 : 28
+        }}>
+            <div style={{
+            fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+            fontSize: 40, lineHeight: 1, letterSpacing: '-0.04em',
+            color: '#F2F2EE',
+            display: 'flex', alignItems: 'baseline', gap: 8
+          }}>
+              {m.value}
+              {m.unit && <span style={{ fontFamily: "'Onest', sans-serif", fontWeight: 400, fontSize: 16, color: 'rgba(242,242,238,0.55)' }}>{m.unit}</span>}
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.4, color: 'rgba(242,242,238,0.62)', maxWidth: 260 }}>
+              {m.label}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>);
+
+}
+
+Object.assign(window, { HeroV2 });
+
+// Block 3 · "Кто мы / Предпринимательский подход" — three layout variants.
+// Shared content + shared brand tokens; only composition / typographic
+// hierarchy / accent treatment changes between variants.
+
+const BLOCK3_THESES = [
+{
+  n: '01',
+  title: 'Предпринимательский подход',
+  body: 'Каждое решение — в логике «как это превратится в выручку». Спорим, режем, переделываем — ради того, чтобы релиз окупался.',
+  tag: 'продукт'
+},
+{
+  n: '02',
+  title: '20+ запусков в рабочих нишах',
+  body: 'Такси, ремонт, фитнес, e-commerce, beauty, AI — знаем, что работает в каждой сфере, а что — выкинутые деньги.',
+  tag: 'опыт'
+},
+{
+  n: '03',
+  title: 'ASO и монетизация — с первой строки кода',
+  body: 'Закладываем модель монетизации и стратегию ASO до старта разработки. Поэтому окупаемость измеряется месяцами, а не годами.',
+  tag: 'экономика'
+},
+{
+  n: '04',
+  title: 'Команда уровня in-house',
+  body: 'Инженеры, дизайнеры, продакт- и ASO-менеджеры — не фриланс-цех, а одна сыгранная команда на проект.',
+  tag: 'команда'
+}];
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// V1 · EDITORIAL — оверсайз-заголовок слева, 2×2 сетка тезисов справа.
+// Тёплый кремовый фон с радиальным градиентом, графитовая типографика,
+// единичный лаймовый акцент для интерактивных элементов / номеров.
+// ─────────────────────────────────────────────────────────────────────────
+function V1Editorial() {
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'radial-gradient(120% 80% at 0% 0%, #F4ECDD 0%, #EFE7D6 35%, #E9E0CC 70%, #DFD4BB 100%)',
+      color: '#0E0E0E',
+      padding: '88px 96px',
+      position: 'relative',
+      overflow: 'hidden',
+      fontFamily: "'Onest', sans-serif"
+    }}>
+      {/* faint paper grain via repeated radial */}
+      <div style={{
+        position: 'absolute', inset: 0, pointerEvents: 'none', opacity: 0.5,
+        background: 'radial-gradient(60% 80% at 100% 100%, rgba(255,255,255,0.5), transparent 60%)'
+      }} />
+
+      <div style={{ position: 'relative', display: 'grid', gridTemplateColumns: '1.05fr 1fr', gap: 88, height: '100%' }}>
+        {/* LEFT */}
+        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+          <div>
+            <div style={{
+              display: 'inline-flex', alignItems: 'center', gap: 10,
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 12, letterSpacing: '0.16em', textTransform: 'uppercase',
+              color: '#3A3A36',
+              padding: '8px 14px',
+              border: '1px solid #2A2A26',
+              borderRadius: 999
+            }}>
+              <span style={{ width: 6, height: 6, borderRadius: 99, background: '#C8FF34' }} />
+              03 / Кто мы · Предпринимательский подход
+            </div>
+
+            <h2 style={{
+              fontFamily: "'Unbounded', sans-serif",
+              fontWeight: 600,
+              fontSize: 76, lineHeight: 0.96, letterSpacing: '-0.035em',
+              margin: '36px 0 0',
+              color: '#0E0E0E',
+              textWrap: 'pretty'
+            }}>
+              Мы не подрядчики.<br />
+              Мы <span style={{
+                fontStyle: 'italic', fontWeight: 400,
+                fontFamily: "'Unbounded', sans-serif",
+                background: 'linear-gradient(180deg, transparent 62%, #C8FF34 62%, #C8FF34 92%, transparent 92%)',
+                padding: '0 6px'
+              }}>партнёры</span> по&nbsp;запуску продукта
+            </h2>
+
+            <p style={{
+              fontSize: 20, lineHeight: 1.45, color: '#2C2C28',
+              margin: '36px 0 0', maxWidth: 560,
+              fontWeight: 400,
+              textWrap: 'pretty'
+            }}>
+              Думаем о&nbsp;вашем приложении как о&nbsp;своём бизнесе. Считаем юнит-экономику, спорим о&nbsp;монетизации, лезем в&nbsp;рынок — и&nbsp;берём ответственность за&nbsp;то, чтобы продукт начал приносить деньги.
+            </p>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginTop: 32 }}>
+            <div style={{
+              display: 'inline-flex', alignItems: 'center', gap: 14,
+              padding: '14px 20px 14px 16px',
+              background: '#0E0E0E', color: '#F4ECDD',
+              borderRadius: 999,
+              fontSize: 15, fontWeight: 500
+            }}>
+              <span style={{
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                width: 28, height: 28, borderRadius: 99, background: '#C8FF34', color: '#0E0E0E',
+                fontFamily: "'JetBrains Mono', monospace", fontSize: 13, fontWeight: 700
+              }}>8+</span>
+              Команда инженеров, дизайнеров и&nbsp;продактов
+            </div>
+            <a style={{
+              fontSize: 15, fontWeight: 500, color: '#0E0E0E',
+              borderBottom: '1px solid #0E0E0E', paddingBottom: 2,
+              textDecoration: 'none', cursor: 'pointer'
+            }}>Как мы работаем →</a>
+          </div>
+        </div>
+
+        {/* RIGHT — 2x2 grid of theses */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1, background: '#2A2A26', border: '1px solid #2A2A26', borderRadius: 28, overflow: 'hidden', alignSelf: 'stretch' }}>
+          {BLOCK3_THESES.map((t, i) =>
+          <div key={t.n} style={{
+            background: '#F4ECDD',
+            padding: '34px 30px',
+            display: 'flex', flexDirection: 'column', gap: 14,
+            minHeight: 0
+          }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: '#3A3A36', letterSpacing: '0.1em' }}>
+                  {t.n}
+                </span>
+                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: '#6A6A60', letterSpacing: '0.14em', textTransform: 'uppercase' }}>
+                  · {t.tag}
+                </span>
+              </div>
+              <div style={{
+              fontFamily: "'Unbounded', sans-serif", fontWeight: 500,
+              fontSize: 21, lineHeight: 1.12, letterSpacing: '-0.02em',
+              color: '#0E0E0E', textWrap: 'balance'
+            }}>{t.title}</div>
+              <div style={{ fontSize: 15, lineHeight: 1.45, color: '#3A3A36', textWrap: 'pretty' }}>
+                {t.body}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>);
+
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// V2 · MANIFESTO — асимметричный лист-манифест. Слева "цифра 03" и фраза,
+// справа — заголовок плюс пронумерованные тезисы с тонкими разделителями.
+// Холодный градиент молочный→ледяной, акцент — насыщенный indigo.
+// ─────────────────────────────────────────────────────────────────────────
+function V2Manifesto() {
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'linear-gradient(135deg, #FAFAF6 0%, #F1EFEA 45%, #E8EAF1 100%)',
+      color: '#0E0E14',
+      padding: '76px 80px 72px',
+      position: 'relative',
+      overflow: 'hidden',
+      fontFamily: "'Onest', sans-serif"
+    }}>
+      {/* big ghosted "03" decoration */}
+      <div style={{
+        position: 'absolute', right: -40, top: -60,
+        fontFamily: "'Unbounded', sans-serif", fontWeight: 700,
+        fontSize: 380, lineHeight: 1, color: '#0E0E14',
+        opacity: 0.04, letterSpacing: '-0.05em', pointerEvents: 'none'
+      }}>03</div>
+
+      <div style={{ position: 'relative', display: 'grid', gridTemplateColumns: '0.85fr 1.15fr', gap: 80, height: '100%' }}>
+        {/* LEFT — manifesto */}
+        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', paddingTop: 8 }}>
+          <div>
+            <div style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 12, letterSpacing: '0.18em', textTransform: 'uppercase',
+              color: '#5A5A66',
+              display: 'flex', alignItems: 'center', gap: 12
+            }}>
+              <span style={{ width: 36, height: 1, background: '#5A5A66' }} />
+              Кто мы / 03
+            </div>
+
+            <h2 style={{
+              fontFamily: "'Unbounded', sans-serif",
+              fontWeight: 500,
+              fontSize: 64, lineHeight: 0.98, letterSpacing: '-0.035em',
+              margin: '32px 0 0', color: '#0E0E14',
+              textWrap: 'balance'
+            }}>
+              Мы&nbsp;не<br />
+              <span style={{ fontWeight: 700 }}>подрядчики.</span><br />
+              Мы — <span style={{
+                fontStyle: 'italic', fontWeight: 400,
+                color: '#3D3DFF'
+              }}>партнёры</span><br />
+              по&nbsp;запуску<br />
+              продукта<span style={{ color: '#3D3DFF' }}>.</span>
+            </h2>
+          </div>
+
+          <div>
+            <p style={{
+              fontSize: 16, lineHeight: 1.5, color: '#2A2A33',
+              maxWidth: 440, margin: 0,
+              textWrap: 'pretty'
+            }}>
+              Думаем о&nbsp;вашем приложении как о&nbsp;своём бизнесе. Считаем юнит-экономику, спорим о&nbsp;монетизации, лезем в&nbsp;рынок — и&nbsp;берём ответственность за&nbsp;то, чтобы продукт начал приносить деньги.
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginTop: 28, flexWrap: 'wrap' }}>
+              <span style={{
+                fontFamily: "'JetBrains Mono', monospace",
+                fontSize: 12, letterSpacing: '0.14em', textTransform: 'uppercase',
+                color: '#0E0E14',
+                padding: '10px 14px', border: '1px solid #0E0E14', borderRadius: 999
+              }}>
+                8+ · команда полного цикла
+              </span>
+              <span style={{
+                fontFamily: "'JetBrains Mono', monospace",
+                fontSize: 12, letterSpacing: '0.14em', textTransform: 'uppercase',
+                color: '#3D3DFF',
+                padding: '10px 14px', border: '1px solid #3D3DFF', borderRadius: 999,
+                background: 'rgba(61,61,255,0.06)'
+              }}>
+                20+ · запусков в&nbsp;продакшен
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT — numbered theses stack */}
+        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', paddingTop: 8 }}>
+          <div style={{
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 11, letterSpacing: '0.2em', textTransform: 'uppercase',
+            color: '#5A5A66', marginBottom: 12, display: 'flex', justifyContent: 'space-between'
+          }}>
+            <span>Принципы / 4</span>
+            <span>Предпринимательский подход ↗</span>
+          </div>
+          <div style={{ borderTop: '1px solid #1A1A22' }}>
+            {BLOCK3_THESES.map((t, i) =>
+            <div key={t.n} style={{
+              display: 'grid', gridTemplateColumns: '64px 1fr', gap: 28,
+              padding: '22px 0 22px',
+              borderBottom: '1px solid #C7C7CC',
+              alignItems: 'baseline'
+            }}>
+                <div style={{
+                fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+                fontSize: 28, color: '#3D3DFF', letterSpacing: '-0.02em'
+              }}>{t.n}</div>
+                <div>
+                  <div style={{
+                  fontFamily: "'Unbounded', sans-serif", fontWeight: 500,
+                  fontSize: 22, lineHeight: 1.15, letterSpacing: '-0.02em',
+                  color: '#0E0E14', marginBottom: 8, textWrap: 'balance'
+                }}>{t.title}</div>
+                  <div style={{ fontSize: 15, lineHeight: 1.5, color: '#3A3A45', maxWidth: 540, textWrap: 'pretty' }}>
+                    {t.body}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>);
+
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// V3 · CARDS — приподнятые карточки с глифами-номерами, чуть более
+// «продуктовый» вид. Молочный фон с лёгким мятным градиентом, акцент —
+// тёмно-зелёный (бренд-цвет студии).
+// ─────────────────────────────────────────────────────────────────────────
+function V3Cards() {
+  const ICONS = {
+    '01':
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 18 L3 4 L11 4 L11 18 Z" />
+        <path d="M11 11 L19 11 L19 18 L11 18" />
+        <path d="M6 8 L8 8" /><path d="M6 11 L8 11" /><path d="M14 14 L16 14" />
+      </svg>,
+
+    '02':
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="11" cy="11" r="8" />
+        <path d="M3 11 L19 11" />
+        <path d="M11 3 C 14 7, 14 15, 11 19" />
+        <path d="M11 3 C 8 7, 8 15, 11 19" />
+      </svg>,
+
+    '03':
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 17 L8 12 L12 15 L19 6" />
+        <path d="M14 6 L19 6 L19 11" />
+      </svg>,
+
+    '04':
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="7" cy="9" r="3" />
+        <circle cx="15" cy="9" r="3" />
+        <path d="M2 18 C 3 14, 11 14, 12 18" />
+        <path d="M10 18 C 11 14, 19 14, 20 18" />
+      </svg>
+
+  };
+
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'linear-gradient(160deg, #F6F4EE 0%, #EFEEE6 50%, #E5EDE4 100%)',
+      color: '#0F1A14',
+      padding: '80px 96px',
+      position: 'relative',
+      overflow: 'hidden',
+      fontFamily: "'Onest', sans-serif"
+    }}>
+      <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: 48 }}>
+
+        {/* TOP — eyebrow row */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{
+            display: 'inline-flex', alignItems: 'center', gap: 12,
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 12, letterSpacing: '0.18em', textTransform: 'uppercase',
+            color: '#0F3A27'
+          }}>
+            <span style={{ width: 8, height: 8, background: '#1B6E45', borderRadius: 99 }} />
+            (03) · Кто мы — Предпринимательский подход
+          </div>
+          <div style={{
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 12, letterSpacing: '0.14em', textTransform: 'uppercase',
+            color: '#3A4A41'
+          }}>
+            8+ инженеров · 20+ запусков
+          </div>
+        </div>
+
+        {/* HEADLINE band */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 60, alignItems: 'end' }}>
+          <h2 style={{
+            fontFamily: "'Unbounded', sans-serif", fontWeight: 500,
+            fontSize: 64, lineHeight: 0.98, letterSpacing: '-0.035em',
+            margin: 0, color: '#0F1A14', textWrap: 'balance'
+          }}>
+            Мы&nbsp;не&nbsp;подрядчики.<br />
+            Мы — <span style={{
+              background: 'linear-gradient(120deg, #1B6E45 0%, #2BA56B 100%)',
+              WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+              fontStyle: 'italic', fontWeight: 600
+            }}>партнёры</span> по&nbsp;запуску&nbsp;продукта
+          </h2>
+          <p style={{
+            fontSize: 17, lineHeight: 1.5, color: '#2A332E',
+            margin: 0, paddingBottom: 8, textWrap: 'pretty'
+          }}>
+            Думаем о&nbsp;приложении как о&nbsp;своём бизнесе: считаем юнит-экономику, спорим о&nbsp;монетизации, лезем в&nbsp;рынок и&nbsp;берём ответственность за&nbsp;выручку.
+          </p>
+        </div>
+
+        {/* CARDS row */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 18, flex: 1, minHeight: 0 }}>
+          {BLOCK3_THESES.map((t) =>
+          <div key={t.n} style={{
+            background: '#FCFBF6',
+            border: '1px solid #DAD7CB',
+            borderRadius: 22,
+            padding: '24px 22px',
+            display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
+            boxShadow: '0 1px 0 rgba(255,255,255,0.9) inset, 0 12px 24px -16px rgba(15,26,20,0.25)',
+            position: 'relative'
+          }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div style={{
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  width: 40, height: 40, borderRadius: 12,
+                  background: '#0F1A14', color: '#D6F5C8'
+                }}>{ICONS[t.n]}</div>
+                  <span style={{
+                  fontFamily: "'JetBrains Mono', monospace", fontSize: 11,
+                  letterSpacing: '0.14em', textTransform: 'uppercase', color: '#6A726B'
+                }}>{t.n} / 04</span>
+                </div>
+                <div style={{
+                fontFamily: "'Unbounded', sans-serif", fontWeight: 500,
+                fontSize: 19, lineHeight: 1.18, letterSpacing: '-0.02em',
+                color: '#0F1A14', marginTop: 22, marginBottom: 12, textWrap: 'balance'
+              }}>{t.title}</div>
+                <div style={{ fontSize: 14, lineHeight: 1.5, color: '#3A4A41', textWrap: 'pretty' }}>
+                  {t.body}
+                </div>
+              </div>
+              <div style={{
+              marginTop: 18,
+              fontFamily: "'JetBrains Mono', monospace", fontSize: 11,
+              letterSpacing: '0.14em', textTransform: 'uppercase', color: '#1B6E45'
+            }}>
+                · {t.tag}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>);
+
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// V4 · HYBRID — каркас A (оверсайз-заголовок + 2×2 карточек, лаймовый
+// маркер на «партнёры»), фон и top-right статистика — из C. Карточки
+// светлее самого фона, чтобы поднимались над мятным градиентом.
+// ─────────────────────────────────────────────────────────────────────────
+function V4Hybrid() {
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'linear-gradient(160deg, #ECE9DD 0%, #E2E0D2 50%, #D0DCCB 100%)',
+      color: '#0F1A14',
+      padding: '56px 80px 64px',
+      position: 'relative',
+      overflow: 'hidden',
+      fontFamily: "'Onest', sans-serif"
+    }}>
+      {/* paper-grain soft highlight */}
+      <div style={{
+        position: 'absolute', inset: 0, pointerEvents: 'none', opacity: 0.55,
+        background: 'radial-gradient(70% 60% at 100% 0%, rgba(255,255,255,0.6), transparent 65%)'
+      }} />
+
+      <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', height: '100%', gap: 0 }}>
+
+        {/* MAIN — 2 columns */}
+        <div style={{ position: 'relative', display: 'grid', gridTemplateColumns: '0.9fr 1.15fr', gap: 56, flex: 1, minHeight: 0 }}>
+
+          {/* LEFT */}
+          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+            <div>
+              <h2 style={{
+                fontFamily: "'Unbounded', sans-serif",
+                fontWeight: 600,
+                fontSize: 76, lineHeight: 0.96, letterSpacing: '-0.035em',
+                margin: 0,
+                color: '#0F1A14',
+                textWrap: 'pretty'
+              }}>
+                Мы не подрядчики.<br />
+                Мы&nbsp;— <span style={{
+                  fontStyle: 'italic', fontWeight: 400,
+                  fontFamily: "'Unbounded', sans-serif",
+                  background: 'linear-gradient(180deg, transparent 62%, #C8FF34 62%, #C8FF34 92%, transparent 92%)',
+                  padding: '0 6px'
+                }}>партнёры</span> по&nbsp;запуску продукта
+              </h2>
+
+              <p style={{
+                fontSize: 20, lineHeight: 1.45, color: '#2A332E',
+                margin: '36px 0 0', maxWidth: 560,
+                fontWeight: 400,
+                textWrap: 'pretty'
+              }}>
+                Думаем о&nbsp;вашем приложении как о&nbsp;своём бизнесе. Считаем юнит-экономику, спорим о&nbsp;монетизации, лезем в&nbsp;рынок — и&nbsp;берём ответственность за&nbsp;то, чтобы продукт начал приносить деньги.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 22, marginTop: 32 }}>
+              <a style={{
+                display: 'inline-flex', alignItems: 'center', gap: 12,
+                padding: '15px 22px 15px 20px',
+                background: '#0F1A14', color: '#F6F4EE',
+                borderRadius: 999,
+                fontSize: 15, fontWeight: 500,
+                textDecoration: 'none', cursor: 'pointer'
+              }}>
+                Как мы работаем
+                <span style={{
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                  width: 22, height: 22, borderRadius: 99, background: '#C8FF34', color: '#0F1A14',
+                  fontSize: 13, fontWeight: 700
+                }}>→</span>
+              </a>
+            </div>
+          </div>
+
+          {/* RIGHT — 2x2 grid of theses */}
+          <div style={{
+            display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1,
+            background: '#1F2A24', border: '1px solid #1F2A24',
+            borderRadius: 28, overflow: 'hidden', alignSelf: 'stretch',
+            boxShadow: '0 24px 48px -32px rgba(15,26,20,0.25)'
+          }}>
+            {BLOCK3_THESES.map((t, i) => {
+              // лёгкий разнотон карточек, чтобы 2×2 ощущалась как разворот, а не как пустая сетка
+              const cardBgs = [
+              'linear-gradient(165deg, #FBF6E8 0%, #F4ECD6 100%)',
+              'linear-gradient(165deg, #F6F1E2 0%, #ECE3CB 100%)',
+              'linear-gradient(165deg, #F0EFE2 0%, #E6E5CF 100%)',
+              'linear-gradient(165deg, #ECEFE5 0%, #DDE3D1 100%)'];
+
+              return (
+                <div key={t.n} style={{
+                  background: cardBgs[i],
+                  padding: '28px 28px 26px',
+                  display: 'flex', flexDirection: 'column',
+                  minHeight: 0,
+                  position: 'relative',
+                  overflow: 'hidden'
+                }}>
+                  {/* top: large number + thin rule */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'relative' }}>
+                    <span style={{
+                      fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+                      fontSize: 32, color: '#0F1A14', letterSpacing: '-0.03em', lineHeight: 1
+                    }}>{t.n}</span>
+                    <span style={{ flex: 1, height: 1, background: '#0F1A14', opacity: 0.22, margin: '0 0 0 16px' }} />
+                  </div>
+
+                  {/* title */}
+                  <div style={{
+                    fontFamily: "'Unbounded', sans-serif", fontWeight: 500,
+                    fontSize: 20, lineHeight: 1.14, letterSpacing: '-0.02em',
+                    color: '#0F1A14', textWrap: 'balance',
+                    hyphens: 'auto', wordBreak: 'break-word',
+                    marginTop: 18, margin: "18px 0px 0px"
+                  }}>{t.title}</div>
+
+                  {/* body */}
+                  <div style={{
+                    fontSize: 15, lineHeight: 1.5, color: '#2A332E',
+                    textWrap: 'pretty', marginTop: 10,
+                    position: 'relative'
+                  }}>
+                    {t.body}
+                  </div>
+                </div>);
+
+            })}
+          </div>
+        </div>
+      </div>
+    </div>);
+
+}
+
+Object.assign(window, { V1Editorial, V2Manifesto, V3Cards, V4Hybrid });
+
+// Block 3 · Кейсы — carousel of project case cards.
+// Each card is full-width; carousel auto-advances every 6s; pause on hover.
+// Reuses Screen* components from screens.jsx for phone visuals.
+
+const CASES = [
+{
+  id: 'taxi',
+  tag: 'Один из последних проектов',
+  title: 'Такси для Челябинской области',
+  desc: 'Локальное такси для малых городов, где не работают Яндекс и InDrive.',
+  metrics: [
+  { v: '7 000+', l: 'скачиваний за 4 месяца' },
+  { v: '+34 %', l: 'прирост в месяц' },
+  { v: '~1,2 млн ₽', l: 'оборот в месяц' }],
+
+  feature: null,
+  theme: 'graphite', accent: '#F2A23A',
+  Screen: 'ScreenTaxi'
+},
+{
+  id: 'repair',
+  tag: 'Ещё один реализованный проект',
+  title: 'Дом от и до',
+  desc: 'Airbnb для ремонтных и отделочных работ с гарантией оплаты.',
+  metrics: [
+  { v: '3 200+', l: 'скачиваний за 6 месяцев' },
+  { v: '480+', l: 'безопасных сделок' },
+  { v: '~2,8 млн ₽', l: 'оборот в месяц' }],
+
+  feature: null,
+  theme: 'ochre', accent: '#9E5C1C',
+  Screen: 'ScreenRepair'
+},
+{
+  id: 'fitness',
+  tag: 'Кейс',
+  title: 'Приложение для сферы фитнеса',
+  desc: 'Автоматизировали составление программ, упростили отслеживание прогресса, открыли регулярный источник дохода через подписки.',
+  metrics: [
+  { v: '12 000+', l: 'активных подписчиков' },
+  { v: '~85 %', l: 'retention за 3 месяца' },
+  { v: '~3,4 млн ₽', l: 'MRR от подписок' }],
+
+  feature: null,
+  theme: 'graphite-warm', accent: '#F58E26',
+  Screen: 'ScreenFitness'
+},
+{
+  id: 'furniture',
+  tag: 'Кейс',
+  title: 'Маркетплейс мебели для дизайнеров',
+  desc: 'Каталог, система заказов и личный кабинет для дизайнеров интерьеров.',
+  metrics: [
+  { v: '600+', l: 'дизайнеров на платформе' },
+  { v: '18 000+', l: 'товаров в каталоге' },
+  { v: '~4,1 млн ₽', l: 'оборот в месяц' }],
+
+  feature: null,
+  theme: 'slate-blue', accent: '#1F2A55',
+  Screen: 'ScreenFurniture'
+}];
+
+
+// Theme colors per card
+const THEMES = {
+  graphite: {
+    bg: 'radial-gradient(80% 70% at 30% 20%, #2A2A30 0%, #131316 60%, #0A0A0C 100%)',
+    text: '#F2F2EE',
+    sub: 'rgba(242,242,238,0.65)',
+    chipBg: 'rgba(242,162,58,0.15)',
+    chipText: '#F2A23A',
+    tile: '#1A1A1F',
+    tileBorder: '1px solid rgba(255,255,255,0.06)'
+  },
+  ochre: {
+    bg: 'linear-gradient(135deg, #F4DDB0 0%, #EAC889 60%, #DBB36A 100%)',
+    text: '#3A2812',
+    sub: 'rgba(58,40,18,0.72)',
+    chipBg: 'rgba(58,40,18,0.92)',
+    chipText: '#F4DDB0',
+    tile: '#FFFFFF',
+    tileBorder: '1px solid rgba(58,40,18,0.08)'
+  },
+  'graphite-warm': {
+    bg: 'radial-gradient(80% 70% at 20% 30%, #322C24 0%, #1B1814 70%, #0F0D0A 100%)',
+    text: '#F4EFEA',
+    sub: 'rgba(244,239,234,0.7)',
+    chipBg: '#F58E26',
+    chipText: '#1B1814',
+    tile: '#23201C',
+    tileBorder: '1px solid rgba(255,255,255,0.06)'
+  },
+  'slate-blue': {
+    bg: 'linear-gradient(135deg, #DCE3F0 0%, #C8D1E6 50%, #ADB9D6 100%)',
+    text: '#0F1530',
+    sub: 'rgba(15,21,48,0.7)',
+    chipBg: '#1F2A55',
+    chipText: '#DCE3F0',
+    tile: '#FFFFFF',
+    tileBorder: '1px solid rgba(31,42,85,0.08)'
+  }
+};
+
+const SCREEN_CMP = {
+  ScreenTaxi: () => <ScreenTaxi />,
+  ScreenRepair: () => <ScreenRepair />,
+  ScreenFitness: () => <ScreenFitness />,
+  ScreenFurniture: () => <ScreenFurniture />
+};
+
+// ─── Single CaseCard ─────────────────────────────────────────────────────
+function CaseCard({ data, idx }) {
+  const t = THEMES[data.theme];
+  const Cmp = SCREEN_CMP[data.Screen];
+
+  // Phone composition — 2 phones, angled, overlapping
+  const phones =
+  <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <div style={{
+      position: 'absolute', left: '8%', top: '14%',
+      transform: 'rotate(-12deg)',
+      transformOrigin: 'center 50%',
+      zIndex: 1
+    }}>
+        <div style={{ transform: 'scale(0.72)', transformOrigin: 'top left' }}>
+          <PhoneBezel><Cmp /></PhoneBezel>
+        </div>
+      </div>
+      <div style={{
+      position: 'absolute', left: '38%', top: '4%',
+      transform: 'rotate(6deg)',
+      transformOrigin: 'center 50%',
+      zIndex: 2
+    }}>
+        <div style={{ transform: 'scale(0.80)', transformOrigin: 'top left' }}>
+          <PhoneBezel><Cmp /></PhoneBezel>
+        </div>
+      </div>
+    </div>;
+
+
+  // Right-side content varies by card kind: metrics+feature OR simple chip
+  const richContent = data.metrics != null;
+
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: t.bg,
+      color: t.text,
+      borderRadius: 28,
+      padding: '28px 40px',
+      display: 'grid',
+      gridTemplateColumns: '0.95fr 1fr',
+      gap: 32,
+      position: 'relative',
+      overflow: 'hidden',
+      fontFamily: "'Onest', sans-serif"
+    }}>
+      {/* LEFT — phones */}
+      <div style={{ position: 'relative', minHeight: 0 }}>
+        {phones}
+      </div>
+
+      {/* RIGHT — content */}
+      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 18 }}>
+        <span style={{
+          display: 'inline-flex', alignSelf: 'flex-start', alignItems: 'center', gap: 8,
+          fontFamily: "'JetBrains Mono', monospace",
+          fontSize: 12, letterSpacing: '0.16em', textTransform: 'uppercase',
+          color: data.accent
+        }}>
+          <span style={{ width: 18, height: 1, background: data.accent }} />
+          {data.tag}
+        </span>
+
+        <h3 style={{
+          fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+          fontSize: 38, lineHeight: 1.02, letterSpacing: '-0.03em',
+          margin: 0, color: t.text, textWrap: 'balance'
+        }}>
+          {data.title}
+        </h3>
+
+        <p style={{
+          fontSize: 16, lineHeight: 1.5, color: t.sub,
+          margin: 0, maxWidth: 540, textWrap: 'pretty'
+        }}>
+          {data.desc}
+        </p>
+
+        {richContent ?
+        <>
+            {/* metrics — stacked rows */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+              {data.metrics.map((m, i) =>
+            <div key={i} style={{
+              background: t.tile, border: t.tileBorder,
+              borderRadius: 12,
+              padding: '12px 18px',
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              gap: 24
+            }}>
+                  <span style={{
+                fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+                fontSize: 22, letterSpacing: '-0.02em',
+                color: t.text
+              }}>{m.v}</span>
+                  <span style={{
+                fontSize: 13, color: t.sub, textAlign: 'right', maxWidth: 220
+              }}>{m.l}</span>
+                </div>
+            )}
+            </div>
+            {data.chip &&
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 6, flexWrap: 'wrap' }}>
+                <span style={{
+              display: 'inline-flex', alignItems: 'center', gap: 8,
+              padding: '10px 16px', borderRadius: 99,
+              background: t.chipBg, color: t.chipText,
+              fontSize: 13, fontWeight: 600
+            }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: t.chipText }} />
+                  {data.chip}
+                </span>
+              </div>
+          }
+          </> :
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 8, flexWrap: 'wrap' }}>
+            <span style={{
+            display: 'inline-flex', alignItems: 'center', gap: 8,
+            padding: '12px 18px', borderRadius: 99,
+            background: t.chipBg, color: t.chipText,
+            fontSize: 14, fontWeight: 600
+          }}>
+              <span style={{ width: 6, height: 6, borderRadius: 99, background: t.chipText }} />
+              {data.chip}
+            </span>
+          </div>
+        }
+      </div>
+    </div>);
+
+}
+
+// ─── Carousel ───────────────────────────────────────────────────────────
+function CasesCarousel() {
+  const [idx, setIdx] = React.useState(0);
+  const [paused, setPaused] = React.useState(false);
+  const ROTATE_MS = 6000;
+  const N = CASES.length;
+
+  React.useEffect(() => {
+    if (paused) return;
+    const t = setInterval(() => setIdx((i) => (i + 1) % N), ROTATE_MS);
+    return () => clearInterval(t);
+  }, [paused, N]);
+
+  const go = (n) => setIdx((n % N + N) % N);
+
+  return (
+    <div
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      style={{ position: 'relative' }}>
+      
+      {/* Track */}
+      <div style={{ overflow: 'hidden', borderRadius: 28 }}>
+        <div style={{
+          display: 'flex',
+          width: `${N * 100}%`,
+          transform: `translateX(-${idx * (100 / N)}%)`,
+          transition: 'transform 800ms cubic-bezier(0.65, 0, 0.2, 1)'
+        }}>
+          {CASES.map((c, i) =>
+          <div key={c.id} style={{ width: `${100 / N}%`, height: 460, padding: 0 }}>
+              <CaseCard data={c} idx={i} />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Controls row */}
+      <div style={{
+        marginTop: 18,
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between'
+      }}>
+        {/* Progress segments */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, maxWidth: 520 }}>
+          {CASES.map((c, i) =>
+          <button
+            key={c.id}
+            onClick={() => go(i)}
+            style={{
+              flex: 1, height: 36, padding: 0,
+              background: 'transparent', border: 'none', cursor: 'pointer',
+              position: 'relative',
+              display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 8,
+              color: i === idx ? '#0F1A14' : 'rgba(15,26,20,0.55)',
+              textAlign: 'left',
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 10, letterSpacing: '0.14em', textTransform: 'uppercase'
+            }}>
+            
+              <span>{String(i + 1).padStart(2, '0')} · {c.id}</span>
+              <span style={{
+              height: 2, background: 'rgba(15,26,20,0.12)', borderRadius: 99, overflow: 'hidden'
+            }}>
+                <span style={{
+                display: 'block', height: '100%',
+                background: '#0F1A14',
+                width: i === idx ? '100%' : i < idx ? '100%' : '0%',
+                transition: i === idx && !paused ?
+                `width ${ROTATE_MS}ms linear` :
+                'width 300ms ease',
+                // re-mount via key when idx changes so transition restarts
+                animation: i === idx && !paused ? `fillBar ${ROTATE_MS}ms linear forwards` : 'none',
+                animationName: `fillBar-${idx}-${i}`
+              }} />
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* Arrow controls */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button
+            onClick={() => go(idx - 1)}
+            style={{
+              width: 48, height: 48, borderRadius: 99,
+              background: '#FCFBF6', border: '1px solid rgba(15,26,20,0.14)',
+              cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              color: '#0F1A14'
+            }}
+            aria-label="Предыдущий">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M10 4L4 8l6 4" />
+            </svg>
+          </button>
+          <button
+            onClick={() => go(idx + 1)}
+            style={{
+              width: 48, height: 48, borderRadius: 99,
+              background: '#0F1A14', border: '1px solid #0F1A14',
+              cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              color: '#FCFBF6'
+            }}
+            aria-label="Следующий">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M6 4l6 4-6 4" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>);
+
+}
+
+// ─── Section shell ──────────────────────────────────────────────────────
+function CasesSection() {
+  return (
+    <div style={{
+      width: '100%', height: '100%',
+      background: 'linear-gradient(160deg, #ECE9DD 0%, #E2E0D2 50%, #D0DCCB 100%)',
+      color: '#0F1A14',
+      padding: '44px 80px 36px',
+      fontFamily: "'Onest', sans-serif",
+      position: 'relative',
+      overflow: 'hidden'
+    }}>
+      {/* paper-grain soft highlight */}
+      <div style={{
+        position: 'absolute', inset: 0, pointerEvents: 'none', opacity: 0.5,
+        background: 'radial-gradient(70% 60% at 100% 0%, rgba(255,255,255,0.6), transparent 65%)'
+      }} />
+
+      {/* Header */}
+      <div style={{
+        position: 'relative',
+        display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 60, alignItems: 'end',
+        marginBottom: 28
+      }}>
+        <div>
+          <h2 style={{
+            fontFamily: "'Unbounded', sans-serif", fontWeight: 600,
+            fontSize: 60, lineHeight: 0.98, letterSpacing: '-0.035em',
+            margin: 0, color: '#0F1A14', textWrap: 'balance'
+          }}>
+            Приложения,<br />
+            на которых <span style={{
+              fontStyle: 'italic', fontWeight: 400,
+              background: 'linear-gradient(180deg, transparent 62%, #C8FF34 62%, #C8FF34 92%, transparent 92%)',
+              padding: '0 6px'
+            }}>уже зарабатывают</span>
+          </h2>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 18 }}>
+          <p style={{
+            fontSize: 16, lineHeight: 1.55, color: '#2A332E',
+            margin: 0, maxWidth: 460, textAlign: 'right', textWrap: 'pretty'
+          }}>
+            Реальные продукты, реальные обороты. Каждый запущен нашей командой и работает в&nbsp;сторах прямо сейчас.
+          </p>
+          <a style={{
+            display: 'inline-flex', alignItems: 'center', gap: 12,
+            padding: '13px 20px 13px 18px',
+            background: '#0F1A14', color: '#F6F4EE',
+            borderRadius: 999, fontSize: 14, fontWeight: 500,
+            textDecoration: 'none', cursor: 'pointer'
+          }}>
+            Посмотреть все кейсы
+            <span style={{
+              display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              width: 22, height: 22, borderRadius: 99, background: '#C8FF34', color: '#0F1A14',
+              fontSize: 12, fontWeight: 700
+            }}>→</span>
+          </a>
+        </div>
+      </div>
+
+      {/* Carousel */}
+      <div style={{ position: 'relative' }}>
+        <CasesCarousel />
+      </div>
+    </div>);
+
+}
+
+Object.assign(window, { CasesSection, CaseCard, CasesCarousel });
+
+
+const PAGE_W = 1440, HERO_H = 900, ABOUT_H = 900, CASES_H = 900;
+
+function useScale() {
+  const calc = () => Math.min(1, window.innerWidth / PAGE_W);
+  const [scale, setScale] = React.useState(typeof window === 'undefined' ? 1 : calc());
+  React.useEffect(() => {
+    const onResize = () => setScale(calc());
+    window.addEventListener('resize', onResize);
+    onResize();
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  return scale;
+}
+
+function ResponsiveFrame({ height, children }) {
+  const scale = useScale();
+  return (
+    <section style={{ width: '100%', height: height * scale, position: 'relative', overflow: 'hidden', background: '#0a0a0a' }}>
+      <div style={{
+        width: PAGE_W,
+        height,
+        position: 'absolute',
+        left: '50%',
+        top: 0,
+        marginLeft: -PAGE_W / 2,
+        transform: `scale(${scale})`,
+        transformOrigin: 'top center'
+      }}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function FullLanding() {
+  return (
+    <main style={{ margin: 0, padding: 0, background: '#0a0a0a', minHeight: '100vh', overflowX: 'hidden' }}>
+      <ResponsiveFrame height={HERO_H}><HeroV2 /></ResponsiveFrame>
+      <ResponsiveFrame height={ABOUT_H}><V4Hybrid /></ResponsiveFrame>
+      <ResponsiveFrame height={CASES_H}><CasesSection /></ResponsiveFrame>
+    </main>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<FullLanding />);
+</script></body></html>
